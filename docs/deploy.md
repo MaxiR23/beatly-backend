@@ -93,7 +93,7 @@ These are read by the launcher, not by the app, so they are not in
 - `WEB_CONCURRENCY`: number of uvicorn workers, default 1. Uvicorn reads it
   natively.
 - `FORWARDED_ALLOW_IPS`: which peers may set `X-Forwarded-*` headers, default
-  `127.0.0.1`. Uvicorn reads it natively. With the default, the headers sent
+  `127.0.0.1,::1`. Uvicorn reads it natively. With the default, the headers sent
   by the platform proxy are ignored, so the app sees every request as plain
   `http` from the proxy's address. That shows in two places
   today: the access log, and the automatic trailing-slash redirect, which
