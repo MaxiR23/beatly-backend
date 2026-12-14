@@ -1,13 +1,16 @@
 # INFO: AI endpoints.
 
 from fastapi import APIRouter, Depends
+from supabase import Client
 
 from core.auth import get_current_user_id
 from core.cache import CacheClient, get_redis
+from core.database import get_db
 from core.image_color_dependency import ImageColors, image_colors, with_image_colors
 from core.search_provider import SearchProvider, get_search_provider
-from models.ai import ResolveTracksRequest, ResolveTracksResult
+from models.ai import AiFeedbackRequest, ResolveTracksRequest, ResolveTracksResult
 from models.responses import ApiSuccess, ok_response
+from services.ai_feedback_service import record_feedback
 from services.ai_resolve_service import resolve_tracks
 
 router = APIRouter(prefix="/ai", tags=["ai"])
@@ -24,3 +27,13 @@ def resolve_tracks_route(
     return with_image_colors(
         colors, ok_response(resolve_tracks(provider, cache, user_id, payload))
     )
+
+
+@router.post("/feedback", response_model=ApiSuccess[None])
+def post_feedback(
+    payload: AiFeedbackRequest,
+    user_id: str = Depends(get_current_user_id),
+    db: Client = Depends(get_db),  # noqa: B008
+) -> ApiSuccess[None]:
+    record_feedback(db, user_id, payload)
+    return ok_response(None)

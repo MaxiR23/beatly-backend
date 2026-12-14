@@ -3721,6 +3721,77 @@ on purpose are not migrations and do not live here: they live in
   that PostgREST cannot see the columns, `NOTIFY pgrst, 'reload schema';` (see
   `035`).
 
+- `055_ai_feedback.sql` — creates `public.ai_feedback`, the feedback on the AI
+  results during the beta (#250, ADR 030). `POST /ai/feedback` stores what a
+  user thinks of a playlist an AI made (`kind = 'playlist'`, a vote and an
+  optional reason) or of a whole session (`kind = 'session'`, a mood), with the
+  provider and model the user chose on the device, the prompt (kept during the
+  beta), and the counts of tracks asked for and found. There is no read
+  endpoint: the team reads the table from Supabase. Fourteen columns: `id`,
+  `user_id`, `kind`, `vote`, `reason`, `mood`, `comment`, `prompt`, `provider`,
+  `model`, `tracks_requested`, `tracks_found`, `playlist_id`, `created_at`.
+  Two foreign keys: `ai_feedback_user_id_fkey` to `auth.users(id)` with `ON
+  DELETE CASCADE` and `ai_feedback_playlist_id_fkey` to `playlists(id)` with `ON
+  DELETE SET NULL` (the row stays when the playlist goes). Twelve named
+  CHECKs, the net under the Python validation of `models/ai.py`:
+  `ai_feedback_kind_check`, `ai_feedback_vote_check`,
+  `ai_feedback_reason_check`, `ai_feedback_mood_check`,
+  `ai_feedback_provider_check` (the enumerations),
+  `ai_feedback_comment_check` and `ai_feedback_prompt_check` (at most 500
+  characters), `ai_feedback_model_check` (at most 100),
+  `ai_feedback_tracks_requested_check` and `ai_feedback_tracks_found_check`
+  (not negative), `ai_feedback_playlist_vote_check` (`playlist` requires
+  `vote`) and `ai_feedback_session_mood_check` (`session` requires `mood`).
+  Index `idx_ai_feedback_user_created` on `(user_id, created_at DESC)` serves
+  the per-user hourly count of the endpoint, as `idx_error_logs_user_created`
+  (`040`) does for `error_logs`. Privileges as `error_logs` (ADR 013): only the
+  backend writes it, with the service-role client; RLS enabled with no policy
+  and `ALL` revoked from `anon` and `authenticated`, because the default
+  privileges of `017` grant `ALL` on new tables to both. `service_role` keeps
+  the `ALL` it gets from the defaults. No guards, `BEGIN`/`COMMIT`. Normal
+  migration: live and new database, after `054`.
+
+  Deployment order: apply it BEFORE the code. The code without `055` answers
+  502 on `POST /ai/feedback` (the table does not exist); nothing else notices.
+  `055` without the code breaks nothing. It depends on `054` only by
+  numbering: the foreign key points at `playlists.id`, which exists since
+  `017`.
+
+  Rollback: `DROP TABLE public.ai_feedback;` (the feedback stored is lost).
+
+  No query is needed before applying: `055` only creates objects and replaces
+  nothing, and a `CREATE` without guards already fails if the name exists.
+
+  Confirmation query, after applying (one query):
+
+  ```sql
+  select c.relrowsecurity as rls,
+         (select count(*) from pg_policy where polrelid = c.oid) as policies,
+         has_table_privilege('anon', c.oid, 'SELECT,INSERT,UPDATE,DELETE') as tbl_anon,
+         has_table_privilege('authenticated', c.oid, 'SELECT,INSERT,UPDATE,DELETE') as tbl_authenticated,
+         has_table_privilege('service_role', c.oid, 'SELECT,INSERT,UPDATE,DELETE') as tbl_service_role,
+         (select count(*) from information_schema.columns
+            where table_schema = 'public' and table_name = 'ai_feedback') as columns,
+         (select string_agg(conname, ', ' order by conname) from pg_constraint where conrelid = c.oid) as constraints,
+         (select confdeltype from pg_constraint where conname = 'ai_feedback_playlist_id_fkey' and conrelid = c.oid) as playlist_on_delete,
+         (select count(*) from public.ai_feedback) as stored
+  from pg_class c
+  where c.oid = 'public.ai_feedback'::regclass;
+  ```
+
+  Expected, exactly one row: `rls = t`, `policies = 0`, `tbl_anon = f`,
+  `tbl_authenticated = f`, `tbl_service_role = t`, `columns = 14`,
+  `constraints` = `ai_feedback_comment_check, ai_feedback_kind_check,
+  ai_feedback_model_check, ai_feedback_mood_check, ai_feedback_pkey,
+  ai_feedback_playlist_id_fkey, ai_feedback_playlist_vote_check,
+  ai_feedback_prompt_check, ai_feedback_provider_check,
+  ai_feedback_reason_check, ai_feedback_session_mood_check,
+  ai_feedback_tracks_found_check, ai_feedback_tracks_requested_check,
+  ai_feedback_user_id_fkey, ai_feedback_vote_check`, `playlist_on_delete = n`
+  (`SET NULL`), `stored = 0` (until the first feedback). Any other value is
+  drift to report. If the route logs that PostgREST cannot find the table,
+  `NOTIFY pgrst, 'reload schema';` (see `035`).
+
 ## INCOMPLETE — pending for the "schema in the repo" batch
 
 Two of the three gaps this section used to list were closed by

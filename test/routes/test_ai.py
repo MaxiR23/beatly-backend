@@ -24,28 +24,50 @@
 #   open when Redis is down
 # - 422 for a missing, empty or oversized list and for invalid text; 401
 #   without a token; Cache-Control: no-store; stored image colors
+# - POST /ai/feedback stores a row for the caller (user_id from the token,
+#   created_at from the clock of the windows) and answers 200 data null
+# - Own playlist_id is stored; a foreign or unknown one is 404
+#   playlist_not_found without an insert, the lookup scoped to the caller
+# - 429 rate_limited at 30 rows in the last hour, without inserting; the
+#   count is scoped to the caller and to the hour
+# - 422 for an unknown or extra field (user_id included), a playlist without
+#   vote, a session without mood, values out of their enumerations or limits,
+#   control characters, tracks_found over tracks_requested; text at its
+#   limit with line breaks and tabs is accepted; 401 without a token
+# - 502/504 on a failing count, lookup or insert, an insert with no row and
+#   a missing count; responses and logs never hold the prompt or the comment
+# - There is no read endpoint (GET /ai/feedback is a 405); no-store
 #
 # What is covered:
 # - Happy path, expected empty, partial and total upstream failure, invalid
-#   input, unauthenticated, rate limit, cache. No parent resource, so no
-#   parent not found. No integration test: the endpoint reads and writes no
-#   table of its own (image colors have theirs).
+#   input, unauthenticated, rate limit, cache. resolve-tracks has no parent
+#   resource, so no parent not found, and no integration test: it reads and
+#   writes no table of its own (image colors have theirs).
+# - feedback: happy path, parent not found (the playlist), cap, invalid
+#   input, unauthenticated, database failure and timeout. No expected-empty
+#   case (it is a write that returns nothing) and no external service: the
+#   database is the only upstream. Its integration test is in
+#   test/integration/test_ai_integration.py.
 #
 # The provider is a MagicMock through get_search_provider, Redis a MagicMock
-# through get_redis.
+# through get_redis, the database a MagicMock through get_db.
 #
 # Run with: pytest test/routes/test_ai.py -v
 #
-# SEE: routes/ai.py, services/ai_resolve_service.py, models/ai.py
+# SEE: routes/ai.py, services/ai_resolve_service.py,
+#      services/ai_feedback_service.py, models/ai.py
 
 import logging
 import threading
 import time
-from unittest.mock import MagicMock
+from datetime import datetime
+from unittest.mock import MagicMock, call
 
+import httpx
 import pytest
 import requests
 from fastapi.testclient import TestClient
+from postgrest.exceptions import APIError
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from app import app
@@ -53,6 +75,7 @@ from core import provider_session
 from core.auth import get_current_user_id
 from core.cache import get_redis
 from core.config import settings
+from core.database import get_db
 from core.provider_session import ProviderSession
 from core.search_provider import PROVIDER_ERRORS, get_search_provider
 from test.fake_provider_http import FakeAdapter, FakeClock, body_response
@@ -71,6 +94,7 @@ def _clear_overrides():
     app.dependency_overrides.pop(get_search_provider, None)
     app.dependency_overrides.pop(get_current_user_id, None)
     app.dependency_overrides.pop(get_redis, None)
+    app.dependency_overrides.pop(get_db, None)
 
 
 def _row(video_id, title, artist, video_type=_ATV, **extra):
@@ -804,3 +828,382 @@ def test_resolve_tracks_carries_the_stored_color(color_checks):
     _use_cache()
 
     color_checks.carries(lambda: _post([_item("A", "One")]))
+
+
+# --- POST /ai/feedback -------------------------------------------------------
+
+_FEEDBACK_URL = "/ai/feedback"
+_PLAYLIST_ID = "22222222-2222-2222-2222-222222222222"
+_SECRET = "secret-db-detail"
+_PROMPT = "a prompt the user typed in private"
+_COMMENT = "a comment the user typed in private"
+
+_FEEDBACK = {
+    "kind": "playlist",
+    "vote": "down",
+    "reason": "missing_songs",
+    "comment": _COMMENT,
+    "prompt": _PROMPT,
+    "provider": "claude",
+    "model": "claude-sonnet-4",
+    "tracks_requested": 20,
+    "tracks_found": 15,
+}
+
+
+def _use_feedback_db(count=0, playlist_data=None, insert_data=None):
+    """One MagicMock: the cap count, the playlist lookup and the insert."""
+    feedback = MagicMock()
+    chain = feedback.select.return_value.eq.return_value.gte.return_value
+    chain.limit.return_value.execute.return_value = MagicMock(data=[], count=count)
+    feedback.insert.return_value.execute.return_value = MagicMock(
+        data=[{"id": "row"}] if insert_data is None else insert_data
+    )
+    playlists = MagicMock()
+    lookup = playlists.select.return_value.eq.return_value.eq.return_value
+    lookup.limit.return_value.execute.return_value = MagicMock(
+        data=[{"id": _PLAYLIST_ID}] if playlist_data is None else playlist_data
+    )
+    db = MagicMock()
+    db.tables = {"ai_feedback": feedback, "playlists": playlists}
+    db.table.side_effect = db.tables.__getitem__
+    app.dependency_overrides[get_db] = lambda: db
+    return db
+
+
+def _feedback_post(body=None, **kwargs):
+    return client.post(
+        _FEEDBACK_URL, json=_FEEDBACK if body is None else body, **kwargs
+    )
+
+
+def _inserted(db):
+    return db.tables["ai_feedback"].insert.call_args.args[0]
+
+
+def test_feedback_stores_a_row_for_the_caller():
+    _use_auth()
+    db = _use_feedback_db()
+
+    response = _feedback_post()
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "data": None}
+    inserted = _inserted(db)
+    assert set(inserted) == {
+        *_FEEDBACK,
+        "mood",
+        "playlist_id",
+        "user_id",
+        "created_at",
+    }
+    assert inserted["user_id"] == _USER_ID
+    assert inserted["mood"] is None
+    assert inserted["playlist_id"] is None
+    assert {k: inserted[k] for k in _FEEDBACK} == _FEEDBACK
+    datetime.fromisoformat(inserted["created_at"])
+    assert [c.args[0] for c in db.table.call_args_list] == ["ai_feedback"] * 2
+
+
+def test_feedback_with_an_own_playlist_id_stores_it():
+    _use_auth()
+    db = _use_feedback_db()
+
+    response = _feedback_post({**_FEEDBACK, "playlist_id": _PLAYLIST_ID})
+
+    assert response.status_code == 200
+    assert _inserted(db)["playlist_id"] == _PLAYLIST_ID
+
+
+def test_feedback_with_a_foreign_or_unknown_playlist_returns_404():
+    _use_auth()
+    db = _use_feedback_db(playlist_data=[])
+
+    response = _feedback_post({**_FEEDBACK, "playlist_id": _PLAYLIST_ID})
+
+    assert response.status_code == 404
+    assert response.json() == {"ok": False, "reason": "playlist_not_found"}
+    db.tables["ai_feedback"].insert.assert_not_called()
+
+
+def test_feedback_playlist_lookup_is_scoped_to_the_caller():
+    _use_auth()
+    db = _use_feedback_db()
+
+    _feedback_post({**_FEEDBACK, "playlist_id": _PLAYLIST_ID})
+
+    playlists = db.tables["playlists"]
+    first = playlists.select.return_value.eq
+    assert first.call_args_list == [call("id", _PLAYLIST_ID)]
+    assert first.return_value.eq.call_args_list == [call("owner_id", _USER_ID)]
+
+
+def test_feedback_returns_502_when_the_count_fails():
+    _use_auth()
+    db = _use_feedback_db()
+    cap = db.tables["ai_feedback"].select.return_value.eq.return_value.gte
+    cap.return_value.limit.return_value.execute.side_effect = APIError(
+        {"message": _SECRET}
+    )
+
+    response = _feedback_post()
+
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "reason": "upstream_error"}
+    assert _SECRET not in response.text
+
+
+def test_feedback_returns_502_when_the_playlist_lookup_fails():
+    _use_auth()
+    db = _use_feedback_db()
+    playlists = db.tables["playlists"]
+    lookup = playlists.select.return_value.eq.return_value.eq.return_value
+    lookup.limit.return_value.execute.side_effect = APIError({"message": _SECRET})
+
+    response = _feedback_post({**_FEEDBACK, "playlist_id": _PLAYLIST_ID})
+
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "reason": "upstream_error"}
+    assert _SECRET not in response.text
+
+
+def test_feedback_returns_502_when_the_insert_fails():
+    _use_auth()
+    db = _use_feedback_db()
+    feedback = db.tables["ai_feedback"]
+    feedback.insert.return_value.execute.side_effect = APIError({"message": _SECRET})
+
+    response = _feedback_post()
+
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "reason": "upstream_error"}
+    assert _SECRET not in response.text
+
+
+def test_feedback_returns_504_when_the_insert_times_out():
+    _use_auth()
+    db = _use_feedback_db()
+    feedback = db.tables["ai_feedback"]
+    feedback.insert.return_value.execute.side_effect = httpx.ReadTimeout(_SECRET)
+
+    response = _feedback_post()
+
+    assert response.status_code == 504
+    assert response.json() == {"ok": False, "reason": "upstream_timeout"}
+    assert _SECRET not in response.text
+
+
+def test_feedback_returns_502_when_the_insert_returns_no_row():
+    _use_auth()
+    _use_feedback_db(insert_data=[])
+
+    response = _feedback_post()
+
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "reason": "upstream_error"}
+
+
+def test_feedback_returns_502_when_the_count_is_missing():
+    _use_auth()
+    db = _use_feedback_db(count=None)
+
+    response = _feedback_post()
+
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "reason": "upstream_error"}
+    db.tables["ai_feedback"].insert.assert_not_called()
+
+
+def test_feedback_rejects_a_user_id_in_the_body():
+    _use_auth()
+    db = _use_feedback_db()
+
+    response = _feedback_post({**_FEEDBACK, "user_id": "someone-else"})
+
+    assert response.status_code == 422
+    assert response.json() == {"ok": False, "reason": "invalid_request"}
+    db.table.assert_not_called()
+
+
+_MINIMAL = {"kind": "playlist", "vote": "up", "provider": "openai", "model": "m"}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {**_MINIMAL, "kind": "other"},
+        {**_MINIMAL, "provider": "mistral"},
+        {k: v for k, v in _MINIMAL.items() if k != "vote"},
+        {**{k: v for k, v in _MINIMAL.items() if k != "vote"}, "vote": None},
+        {"kind": "session", "provider": "gemini", "model": "m"},
+        {**_MINIMAL, "vote": "sideways"},
+        {**_MINIMAL, "reason": "boring"},
+        {"kind": "session", "mood": "great", "provider": "gemini", "model": "m"},
+        {**_MINIMAL, "comment": "x" * 501},
+        {**_MINIMAL, "prompt": "x" * 501},
+        {**_MINIMAL, "model": ""},
+        {**_MINIMAL, "model": "   "},
+        {**_MINIMAL, "model": "x" * 101},
+        {**_MINIMAL, "model": "two\nlines"},
+        {**_MINIMAL, "tracks_requested": -1},
+        {**_MINIMAL, "tracks_found": -1},
+        {**_MINIMAL, "tracks_requested": 3, "tracks_found": 4},
+        {**_MINIMAL, "comment": "bad\x00char"},
+        {**_MINIMAL, "prompt": "bad\x1bchar"},
+        {**_MINIMAL, "extra": "field"},
+        {**_MINIMAL, "playlist_id": "not-a-uuid"},
+        {**_MINIMAL, "model": None},
+    ],
+)
+def test_feedback_rejects_invalid_input(body):
+    _use_auth()
+    db = _use_feedback_db()
+
+    response = _feedback_post(body)
+
+    assert response.status_code == 422
+    assert response.json() == {"ok": False, "reason": "invalid_request"}
+    db.table.assert_not_called()
+
+
+def test_feedback_accepts_text_at_its_limits_with_newlines_and_tabs():
+    _use_auth()
+    db = _use_feedback_db()
+    text = "line\r\n\tindented" + "x" * (500 - len("line\r\n\tindented"))
+    body = {
+        **_MINIMAL,
+        "comment": text,
+        "prompt": text,
+        "model": "m" * 100,
+        "tracks_requested": 5,
+        "tracks_found": 5,
+    }
+
+    response = _feedback_post(body)
+
+    assert response.status_code == 200
+    inserted = _inserted(db)
+    assert inserted["comment"] == text
+    assert inserted["prompt"] == text
+    assert inserted["model"] == "m" * 100
+
+
+def test_feedback_accepts_a_session_with_a_mood_and_no_vote():
+    _use_auth()
+    db = _use_feedback_db()
+
+    response = _feedback_post(
+        {"kind": "session", "mood": "good", "provider": "gemini", "model": "m"}
+    )
+
+    assert response.status_code == 200
+    assert _inserted(db)["vote"] is None
+
+
+def test_feedback_without_token_returns_401():
+    db = _use_feedback_db()
+
+    response = _feedback_post()
+
+    assert response.status_code == 401
+    assert response.json() == {"ok": False, "reason": "unauthorized"}
+    db.table.assert_not_called()
+
+
+def test_feedback_over_the_cap_returns_429_without_insert():
+    _use_auth()
+    db = _use_feedback_db(count=30)
+
+    response = _feedback_post()
+
+    assert response.status_code == 429
+    assert response.json() == {"ok": False, "reason": "rate_limited"}
+    db.tables["ai_feedback"].insert.assert_not_called()
+
+
+def test_feedback_below_the_cap_inserts():
+    _use_auth()
+    db = _use_feedback_db(count=29)
+
+    response = _feedback_post()
+
+    assert response.status_code == 200
+    db.tables["ai_feedback"].insert.assert_called_once()
+
+
+def test_feedback_cap_query_is_scoped_to_the_caller_and_the_hour():
+    _use_auth()
+    db = _use_feedback_db()
+
+    _feedback_post()
+
+    table = db.tables["ai_feedback"]
+    assert table.select.call_args == call("id", count="exact")
+    assert table.select.return_value.eq.call_args_list == [call("user_id", _USER_ID)]
+    since = table.select.return_value.eq.return_value.gte.call_args.args
+    assert since[0] == "created_at"
+    created = datetime.fromisoformat(_inserted(db)["created_at"])
+    assert (created - datetime.fromisoformat(since[1])).total_seconds() == 3600
+
+
+def test_feedback_responses_never_echo_the_prompt_or_comment():
+    _use_auth()
+    cases = []
+
+    db = _use_feedback_db()
+    feedback = db.tables["ai_feedback"]
+    feedback.insert.return_value.execute.side_effect = APIError(
+        {"message": f"{_PROMPT} {_COMMENT}"}
+    )
+    cases.append(_feedback_post())
+
+    db = _use_feedback_db()
+    feedback = db.tables["ai_feedback"]
+    feedback.insert.return_value.execute.side_effect = httpx.ReadTimeout(_PROMPT)
+    cases.append(_feedback_post())
+
+    _use_feedback_db(count=30)
+    cases.append(_feedback_post())
+
+    _use_feedback_db()
+    cases.append(_feedback_post({**_FEEDBACK, "kind": "nope"}))
+
+    assert [r.status_code for r in cases] == [502, 504, 429, 422]
+    for response in cases:
+        assert _PROMPT not in response.text
+        assert _COMMENT not in response.text
+
+
+def test_feedback_never_logs_the_prompt_or_comment(caplog):
+    _use_auth()
+    db = _use_feedback_db()
+    feedback = db.tables["ai_feedback"]
+    feedback.insert.return_value.execute.side_effect = APIError({"message": _SECRET})
+
+    with caplog.at_level(logging.DEBUG):
+        _feedback_post()
+        _use_feedback_db(count=30)
+        _feedback_post()
+
+    assert caplog.records
+    assert _PROMPT not in caplog.text
+    assert _COMMENT not in caplog.text
+
+
+def test_there_is_no_feedback_read_endpoint():
+    _use_auth()
+    _use_feedback_db()
+
+    response = client.get(_FEEDBACK_URL)
+
+    assert response.status_code == 405
+    assert response.json() == {"ok": False, "reason": "method_not_allowed"}
+
+
+def test_feedback_sends_no_store():
+    _use_auth()
+    _use_feedback_db()
+
+    response = _feedback_post()
+
+    assert response.headers["Cache-Control"] == "no-store"

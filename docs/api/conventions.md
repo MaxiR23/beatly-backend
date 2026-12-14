@@ -65,7 +65,7 @@ here" from "navigation error".
 | `track_not_found` | 404 | No track on the external provider matches the given id, as reported by its own playability status. Also returned when the requested track does not meet the [track artists rule](#track-artists) (`GET /tracks/{id}/upnext`, `GET /public/tracks/{id}`) |
 | `genre_not_found` | 404 | No genre matches the given slug. Returned by `GET /genres/{slug}/playlists` and `GET /genres/{slug}/categories`, and by `POST /ingest/genres` when a slug of the body matches no genre; nothing is written |
 | `too_few_artists` | 422 | `POST /onboarding/complete`: fewer than 5 of the artists sent exist after skipping the ones the external provider confirms are gone; nothing was written |
-| `rate_limited` | 429 | Too many requests from this user in a short window. Returned by `POST /errors/playback` past its per-user cap (nothing was stored) and by `POST /ai/resolve-tracks` past 20 requests per hour |
+| `rate_limited` | 429 | Too many requests from this user in a short window. Returned by `POST /errors/playback` past its per-user cap (nothing was stored), by `POST /ai/resolve-tracks` past 20 requests per hour, and by `POST /ai/feedback` past 30 per hour (nothing was stored) |
 
 ## Time limits
 
