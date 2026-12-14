@@ -55,6 +55,21 @@ def provider_deadline(budget: float) -> Iterator[None]:
         _deadline.reset(token)
 
 
+@contextmanager
+def provider_call_deadline(seconds: float) -> Iterator[None]:
+    # A deadline for the calls inside the block that can shorten the
+    # request's budget but never extend it: the sooner of now + seconds
+    # and the deadline in force. Its own holder, like a nested
+    # provider_deadline, so clearing the request's holder does not touch it.
+    current = _current_deadline()
+    own = _now() + seconds
+    token = _deadline.set(_Budget(own if current is None else min(current, own)))
+    try:
+        yield
+    finally:
+        _deadline.reset(token)
+
+
 def clear_provider_deadline() -> None:
     # Clears the deadline of the holder of the current request. It mutates
     # the shared holder, so every copy of the request's context sees it,

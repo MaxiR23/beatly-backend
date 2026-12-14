@@ -124,6 +124,13 @@ class Settings(BaseSettings):
     recommendations_history_albums: int = Field(default=3, ge=0, le=15)
     recommendations_parallel_calls: int = Field(default=4, ge=1, le=8)
 
+    # AI song resolution (ADR 030). concurrency is the number of simultaneous
+    # searches of one POST /ai/resolve-tracks (8 is the most that was measured
+    # in ADR 025); search_timeout, in seconds, bounds each search and can only
+    # shorten the request's provider budget, never extend it.
+    ai_resolve_concurrency: int = Field(default=5, ge=1, le=8)
+    ai_resolve_search_timeout: float = Field(default=4.0, gt=0)
+
     # Internal ingest endpoint (POST /ingest/genres). The token is the only
     # credential the collector holds; without it the endpoint answers 401 to
     # everything. ingest_rpc_timeout is the read timeout, in seconds, of the

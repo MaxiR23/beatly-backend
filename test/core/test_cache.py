@@ -16,6 +16,11 @@
 #   the exact arguments
 # - cache_set logs exactly one WARNING and does not propagate when
 #   cache.set raises a RedisError
+# - cache_get_many: no keys is [] without touching Redis; one mget; a
+#   RedisError gives all None with one WARNING; a corrupt value gives None
+#   for that value only
+# - cache_set_many: no values touches nothing; one non-transactional pipeline
+#   with a set(key, json, ex=ttl) per key; a RedisError does not propagate
 # - cache_key builds "beatly:v1:{domain}:{identifier}"
 # - hashed_key normalizes case, surrounding whitespace and internal
 #   whitespace (tabs included) to the same key, truncates to 200 chars
@@ -34,13 +39,21 @@
 # SEE: core/cache.py
 
 import logging
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 from pydantic import BaseModel
 from redis.exceptions import ConnectionError as RedisConnectionError
 
-from core.cache import cache_get, cache_key, cache_set, cache_ttl, hashed_key
+from core.cache import (
+    cache_get,
+    cache_get_many,
+    cache_key,
+    cache_set,
+    cache_set_many,
+    cache_ttl,
+    hashed_key,
+)
 
 
 class _Widget(BaseModel):
@@ -225,3 +238,88 @@ def test_cache_ttl_redis_error_returns_none_and_logs_one_warning(caplog):
     assert len(warnings) == 1
     assert "ConnectionError" in warnings[0].getMessage()
     assert "secret connection detail" not in caplog.text
+
+
+def test_cache_get_many_with_no_keys_does_not_touch_redis():
+    cache = MagicMock()
+
+    assert cache_get_many(cache, [], _Widget) == []
+    cache.mget.assert_not_called()
+
+
+def test_cache_get_many_reads_with_one_mget():
+    cache = MagicMock()
+    cache.mget.return_value = [
+        _Widget(name="a", count=1).model_dump_json().encode(),
+        None,
+    ]
+
+    result = cache_get_many(cache, ["k1", "k2"], _Widget)
+
+    assert result == [_Widget(name="a", count=1), None]
+    cache.mget.assert_called_once_with(["k1", "k2"])
+
+
+def test_cache_get_many_redis_error_gives_none_for_all_and_one_warning(caplog):
+    cache = MagicMock()
+    cache.mget.side_effect = RedisConnectionError("secret connection detail")
+
+    with caplog.at_level(logging.DEBUG, logger="core.cache"):
+        result = cache_get_many(cache, ["k1", "k2"], _Widget)
+
+    assert result == [None, None]
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "keys=2" in warnings[0].getMessage()
+    assert "secret connection detail" not in caplog.text
+
+
+def test_cache_get_many_a_corrupt_value_is_none_for_that_value_only(caplog):
+    cache = MagicMock()
+    cache.mget.return_value = [
+        b"not json",
+        _Widget(name="b", count=2).model_dump_json().encode(),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="core.cache"):
+        result = cache_get_many(cache, ["k1", "k2"], _Widget)
+
+    assert result == [None, _Widget(name="b", count=2)]
+    assert "key=k1" in caplog.text
+
+
+def test_cache_set_many_with_no_values_does_not_touch_redis():
+    cache = MagicMock()
+
+    cache_set_many(cache, {}, ttl=60)
+
+    cache.pipeline.assert_not_called()
+
+
+def test_cache_set_many_writes_every_key_in_one_pipeline_with_the_ttl():
+    cache = MagicMock()
+
+    cache_set_many(
+        cache,
+        {"k1": _Widget(name="a", count=1), "k2": _Widget(name="b", count=2)},
+        ttl=60,
+    )
+
+    cache.pipeline.assert_called_once_with(transaction=False)
+    pipe = cache.pipeline.return_value
+    assert pipe.set.call_args_list == [
+        call("k1", _Widget(name="a", count=1).model_dump_json(), ex=60),
+        call("k2", _Widget(name="b", count=2).model_dump_json(), ex=60),
+    ]
+    pipe.execute.assert_called_once()
+
+
+def test_cache_set_many_redis_error_does_not_propagate_and_logs_a_warning(caplog):
+    cache = MagicMock()
+    cache.pipeline.return_value.execute.side_effect = RedisConnectionError("secret")
+
+    with caplog.at_level(logging.WARNING, logger="core.cache"):
+        cache_set_many(cache, {"k1": _Widget(name="a", count=1)}, ttl=60)
+
+    assert "ConnectionError" in caplog.text
+    assert "secret" not in caplog.text
