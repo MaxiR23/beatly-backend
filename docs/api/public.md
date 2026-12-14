@@ -186,8 +186,10 @@ with no thumbnail, so a playlist with plenty of tracks can still return
 fewer than 4 miniatures if the first few happen to lack one.
 
 There is no `thumbnail_url` field here because `public.playlists` has no
-cover-art column at all — the mosaic in `thumbnails` is this endpoint's
-only cover, and so there is no `image` either, only `mosaic`. Compare with
+cover-art image column. It does have `cover_family` and `cover_hue` since
+migration 054, which the public share does not expose — the mosaic in
+`thumbnails` is this endpoint's only cover, and so there is no `image` either,
+only `mosaic`. Compare with
 the genre playlist below, whose table does have one.
 
 ## GET /public/genre-playlists/{playlist_id}

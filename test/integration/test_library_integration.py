@@ -9,6 +9,8 @@
 #   tiers, and stores the URL as sent
 # - GET /library gives image null and mosaic [] to a saved item without
 #   thumbnail, and an own playlist carries one mosaic tier set per URL
+# - GET /library carries the cover of an AI playlist (054, #250) and null for
+#   an own user playlist and a saved item
 # - A re-POST that omits an optional, or sends it null, keeps the stored
 #   value; one with new values replaces them. This lives here because a
 #   mock cannot show that PostgREST leaves an omitted column alone
@@ -401,6 +403,7 @@ def test_get_library_includes_a_saved_artist(client, make_user):
         "subtitle": None,
         "source": "external",
         "thumbnail_urls": [],
+        "cover": None,
         "image": _IMAGE,
         "mosaic": [],
     }
@@ -542,3 +545,27 @@ def test_get_library_filtered_by_kind_empty_is_an_empty_first_page(client, make_
             "page": {"limit": 50, "next_cursor": None, "has_more": False, "total": 0},
         },
     }
+
+
+def test_get_library_shows_the_cover_of_an_ai_playlist(client, make_user):
+    user = make_user()
+    cover = {"family": "calma", "hue": 7}
+    ai = client.post(
+        "/playlists",
+        json={"title": "AI", "source": "ai", "cover": cover},
+        headers=user.headers,
+    ).json()["data"]
+    own = client.post(
+        "/playlists", json={"title": "Mine"}, headers=user.headers
+    ).json()["data"]
+    saved = _required()
+    client.post("/library", json=saved, headers=user.headers)
+
+    response = client.get("/library", headers=user.headers)
+
+    assert response.status_code == 200
+    items = {item["id"]: item for item in response.json()["data"]["items"]}
+    assert items[ai["id"]]["cover"] == cover
+    assert items[ai["id"]]["source"] == "user"
+    assert items[own["id"]]["cover"] is None
+    assert items[saved["external_id"]]["cover"] is None

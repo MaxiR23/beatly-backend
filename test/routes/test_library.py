@@ -256,6 +256,7 @@ _LIKED_ENTRY = {
     "subtitle": None,
     "source": "liked",
     "thumbnail_urls": [],
+    "cover": None,
     "image": None,
     "mosaic": [],
 }
@@ -297,10 +298,15 @@ def _entry(row: dict, urls=()) -> dict:
     # added_at never leave the service, they only exist to drive the
     # cursor. thumbnail_urls is always present (#160).
     entry = {
-        key: value for key, value in row.items() if key not in ("row_id", "added_at")
+        key: value
+        for key, value in row.items()
+        if key not in ("row_id", "added_at", "cover_family", "cover_hue")
     }
+    family = row.get("cover_family")
+    cover = None if family is None else {"family": family, "hue": row["cover_hue"]}
     return {
         **entry,
+        "cover": cover,
         "thumbnail_urls": list(urls),
         "image": _image(entry["thumbnail_url"]),
         "mosaic": [_same_in_every_tier(url) for url in urls],
@@ -566,6 +572,7 @@ def test_view_rows_map_to_library_entries():
         "subtitle": None,
         "source": "user",
         "thumbnail_urls": [],
+        "cover": None,
         "image": None,
         "mosaic": [],
     }
@@ -577,6 +584,7 @@ def test_view_rows_map_to_library_entries():
         "subtitle": "Some Artist",
         "source": "spotify",
         "thumbnail_urls": [],
+        "cover": None,
         "image": _same_in_every_tier("https://example.com/zeta.png"),
         "mosaic": [],
     }
@@ -588,6 +596,7 @@ def test_view_rows_map_to_library_entries():
         "subtitle": "Some Creator",
         "source": "external",
         "thumbnail_urls": [],
+        "cover": None,
         "image": _same_in_every_tier("https://example.com/friends.png"),
         "mosaic": [],
     }
@@ -617,6 +626,7 @@ def test_saved_genre_playlist_subtitle_is_beatly():
                     "subtitle": "Beatly",
                     "source": "genre",
                     "thumbnail_urls": [],
+                    "cover": None,
                     "image": _same_in_every_tier("https://example.com/genre.png"),
                     "mosaic": [],
                 },
@@ -1612,6 +1622,7 @@ def test_get_library_includes_a_saved_artist_in_the_view_order():
         "subtitle": None,
         "source": "external",
         "thumbnail_urls": [],
+        "cover": None,
         "image": _TIERS,
         "mosaic": [],
     }
@@ -1929,3 +1940,50 @@ def test_unauthenticated_remove_library_item_returns_unauthorized():
 
     assert response.status_code == 401
     assert response.json() == {"ok": False, "reason": "unauthorized"}
+
+
+# An own playlist made by an AI: the view carries its cover flat (054) and the
+# entry folds it into cover.
+_VIEW_AI_PLAYLIST = {
+    **_VIEW_OWN_PLAYLIST,
+    "title": "Late night",
+    "cover_family": "noche",
+    "cover_hue": -12,
+}
+
+
+def test_list_library_entry_of_an_ai_playlist_carries_its_cover():
+    _use_auth()
+    _use_db(_fake_list_db(data=[_VIEW_AI_PLAYLIST], count=1))
+
+    response = client.get("/library")
+
+    assert response.status_code == 200
+    entry = response.json()["data"]["items"][1]
+    assert entry["cover"] == {"family": "noche", "hue": -12}
+    assert entry["source"] == "user"
+    assert "cover_family" not in entry
+    assert "cover_hue" not in entry
+
+
+def test_list_library_entries_without_cover_are_null():
+    _use_auth()
+    row = {**_VIEW_SAVED_ALBUM, "cover_family": None, "cover_hue": None}
+    _use_db(_fake_list_db(data=[_VIEW_OWN_PLAYLIST, row], count=2))
+
+    response = client.get("/library")
+
+    items = response.json()["data"]["items"]
+    assert [item["cover"] for item in items] == [None, None, None]
+
+
+def test_list_library_selects_the_cover_columns():
+    _use_auth()
+    db = _fake_list_db(data=[], count=0)
+    _use_db(db)
+
+    client.get("/library")
+
+    selected = db.table.return_value.select.call_args.args[0]
+    assert "cover_family" in selected
+    assert "cover_hue" in selected

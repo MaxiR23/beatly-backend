@@ -1,5 +1,7 @@
 # INFO: Playlist request/response models.
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
 from core.thumbnails import image_tiers, mosaic_tiers
@@ -20,6 +22,47 @@ BULK_TRACKS_LIMIT = 200
 LIKED_PLAYLIST_ID = "liked"
 
 
+# Mirrors playlists_source_check / playlists_cover_family_check (054), so a
+# value outside the CHECK is a 422 instead of a 502.
+PlaylistSource = Literal["user", "ai"]
+CoverFamily = Literal[
+    "energia",
+    "calma",
+    "fiesta",
+    "nostalgia",
+    "noche",
+    "melancolia",
+    "calle",
+    "verano",
+]
+
+
+# The cover the app draws for an AI playlist: a mood family and a hue shift.
+# Stored flat as cover_family / cover_hue (054); family and hue travel together.
+class PlaylistCover(BaseModel):
+    family: CoverFamily
+    hue: int = Field(ge=-30, le=30)
+
+
+def fold_cover_columns(data: object) -> object:
+    # Folds the two flat columns into the nested cover. A half pair reaches
+    # the model and fails as a ValidationError, which the services translate
+    # to a 502. Data without the columns (a model_dump, which already carries
+    # cover) is returned as it came.
+    if isinstance(data, dict) and ("cover_family" in data or "cover_hue" in data):
+        folded = {k: v for k, v in data.items() if k not in _COVER_COLUMNS}
+        family = data.get("cover_family")
+        hue = data.get("cover_hue")
+        folded["cover"] = (
+            None if family is None and hue is None else {"family": family, "hue": hue}
+        )
+        return folded
+    return data
+
+
+_COVER_COLUMNS = ("cover_family", "cover_hue")
+
+
 class Playlist(BaseModel):
     id: str
     owner_id: str
@@ -28,6 +71,15 @@ class Playlist(BaseModel):
     is_public: bool = False
     created_at: str
     updated_at: str
+    # Defaults keep the models built by hand (the liked playlist) at
+    # "user" with no cover. cover is folded from cover_family/cover_hue.
+    source: PlaylistSource = "user"
+    cover: PlaylistCover | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fold_cover(cls, data: object) -> object:
+        return fold_cover_columns(data)
 
     @field_validator("is_public", mode="before")
     @classmethod
@@ -130,12 +182,6 @@ class PlaylistWithTracks(PlaylistDetail):
     has_more: bool
 
 
-class CreatePlaylistRequest(BaseModel):
-    title: str = Field(min_length=1, max_length=200)
-    description: str | None = None
-    is_public: bool = False
-
-
 class UpdatePlaylistRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = None
@@ -171,6 +217,26 @@ class BulkAddPlaylistTracksRequest(BaseModel):
     tracks: list[AddPlaylistTrackRequest] = Field(
         min_length=1, max_length=BULK_TRACKS_LIMIT
     )
+
+
+class CreatePlaylistRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str | None = None
+    is_public: bool = False
+    source: PlaylistSource = "user"
+    cover: PlaylistCover | None = None
+    # Loaded right after the insert, same item shape and cap as the bulk add.
+    tracks: list[AddPlaylistTrackRequest] | None = Field(
+        default=None, min_length=1, max_length=BULK_TRACKS_LIMIT
+    )
+
+    @model_validator(mode="after")
+    def _cover_matches_source(self) -> CreatePlaylistRequest:
+        if self.source == "ai" and self.cover is None:
+            raise ValueError("an ai playlist requires a cover")
+        if self.source == "user" and self.cover is not None:
+            raise ValueError("a user playlist has no cover")
+        return self
 
 
 # Counts rather than the added rows: the caller sent the metadata, so the

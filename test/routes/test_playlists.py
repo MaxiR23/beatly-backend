@@ -348,6 +348,10 @@ _PLAYLIST_ROW = {
     "updated_at": "2026-01-01T00:00:00Z",
 }
 
+# What the API answers for _PLAYLIST_ROW: the row plus source and the cover
+# folded from cover_family/cover_hue (054), null for a user playlist.
+_PLAYLIST_DATA = {**_PLAYLIST_ROW, "source": "user", "cover": None}
+
 _OTHER_PLAYLIST_ROW = {**_PLAYLIST_ROW, "owner_id": _OTHER_USER_ID}
 
 # A second page's worth: older than _PLAYLIST_ROW and with a different id,
@@ -455,6 +459,8 @@ def _list_item(row, urls=()):
     # and the detail endpoint, which do not carry it.
     return {
         **row,
+        "source": "user",
+        "cover": None,
         "thumbnail_urls": list(urls),
         "mosaic": [_same_in_every_tier(url) for url in urls],
     }
@@ -730,7 +736,7 @@ def test_create_playlist_returns_created_playlist():
     assert response.status_code == 200
     body = response.json()
     assert body["ok"] is True
-    assert body["data"] == _PLAYLIST_ROW
+    assert body["data"] == _PLAYLIST_DATA
 
 
 def test_create_playlist_sends_owner_id_from_token():
@@ -748,6 +754,9 @@ def test_create_playlist_sends_owner_id_from_token():
             "title": "Road trip",
             "description": "Songs for the car",
             "is_public": False,
+            "source": "user",
+            "cover_family": None,
+            "cover_hue": None,
             "owner_id": _USER_ID,
         }
     )
@@ -1356,6 +1365,8 @@ def test_get_liked_playlist_returns_metadata_and_aggregates_without_tracks():
         "is_public",
         "created_at",
         "updated_at",
+        "source",
+        "cover",
         "total_count",
         "total_duration_seconds",
     }
@@ -2340,13 +2351,15 @@ def test_get_playlist_returns_metadata_and_aggregates_without_tracks():
         "is_public",
         "created_at",
         "updated_at",
+        "source",
+        "cover",
         "total_count",
         "total_duration_seconds",
         "thumbnail_urls",
         "mosaic",
     }
     assert body["data"] == {
-        **_PLAYLIST_ROW,
+        **_PLAYLIST_DATA,
         "total_count": 2,
         "total_duration_seconds": 420,
         "thumbnail_urls": [],
@@ -3796,7 +3809,7 @@ def test_update_playlist_updates_editable_fields():
     assert response.status_code == 200
     body = response.json()
     assert body["ok"] is True
-    assert body["data"] == updated
+    assert body["data"] == {**updated, "source": "user", "cover": None}
     db.table.return_value.update.assert_called_once_with(
         {"title": "Night drive", "description": "Slower", "is_public": True}
     )
@@ -3860,7 +3873,7 @@ def test_update_playlist_empty_body_returns_current_state_without_writing():
     assert response.status_code == 200
     body = response.json()
     assert body["ok"] is True
-    assert body["data"] == _PLAYLIST_ROW
+    assert body["data"] == _PLAYLIST_DATA
     db.table.return_value.update.assert_not_called()
 
 
@@ -5910,3 +5923,304 @@ def test_add_playlist_track_shortens_cache_control_only_while_a_color_is_pending
     color_checks,
 ):
     color_checks.shortens_cache_control(_add_playlist_track)
+
+
+# --- POST /playlists: source, cover and tracks (054, #250) ------------------
+
+_AI_COVER = {"family": "noche", "hue": -12}
+
+_AI_PLAYLIST_ROW = {
+    **_PLAYLIST_ROW,
+    "title": "Late night",
+    "source": "ai",
+    "cover_family": "noche",
+    "cover_hue": -12,
+}
+
+
+def _fake_create_with_tracks_db(
+    insert_rows=None,
+    delete_error=None,
+    rpc_error=None,
+    rpc_data=None,
+    last_key_rows=None,
+):
+    # POST /playlists with tracks touches playlists (insert, the editable
+    # read, delete), tracks (the upsert), playlist_tracks (the last key) and
+    # the bulk RPC. The playlist the insert answers with is also the row the
+    # editable check reads back.
+    rows = [_AI_PLAYLIST_ROW] if insert_rows is None else insert_rows
+
+    def configure(name, table):
+        if name == "playlists":
+            _pin(table.insert.return_value, data=rows)
+            _pin(table.select.return_value.eq.return_value, data=rows)
+            _pin(table.delete.return_value.eq.return_value, error=delete_error)
+        elif name == "tracks":
+            _pin(table.upsert.return_value, data=[_TRACK_ONE, _TRACK_TWO])
+        elif name == "playlist_tracks":
+            _pin(
+                table.select.return_value.eq.return_value.order.return_value.limit.return_value,
+                data=last_key_rows or [],
+            )
+
+    db = _fake_multi_table_db(configure)
+    _pin(
+        db.rpc.return_value,
+        data=_bulk_rpc(added=2) if rpc_data is None else rpc_data,
+        error=rpc_error,
+    )
+    return db
+
+
+def _ai_body(**overrides):
+    return {
+        "title": "Late night",
+        "source": "ai",
+        "cover": _AI_COVER,
+        "tracks": [_ADD_ONE_BODY, _ADD_TWO_BODY],
+        **overrides,
+    }
+
+
+def test_create_ai_playlist_with_cover_and_tracks_returns_it():
+    db = _fake_create_with_tracks_db()
+    _use_db(db)
+    _use_auth()
+
+    response = client.post("/playlists", json=_ai_body())
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["source"] == "ai"
+    assert data["cover"] == _AI_COVER
+    assert "cover_family" not in data
+    assert "cover_hue" not in data
+    insert = db.tables["playlists"].insert.call_args.args[0]
+    assert insert["source"] == "ai"
+    assert insert["cover_family"] == "noche"
+    assert insert["cover_hue"] == -12
+    assert insert["owner_id"] == _USER_ID
+    assert "tracks" not in insert
+    name, args = _bulk_call(db)
+    assert name == "add_playlist_tracks_bulk"
+    assert args["p_playlist_id"] == _PLAYLIST_ID
+    assert args["p_track_ids"] == [_TRACK_ONE_ID, _TRACK_TWO_ID]
+    db.tables["playlists"].delete.assert_not_called()
+
+
+def test_create_playlist_without_source_behaves_as_before():
+    db = _fake_create_db(data=[_PLAYLIST_ROW])
+    _use_db(db)
+    _use_auth()
+
+    response = client.post("/playlists", json={"title": "Road trip"})
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["source"] == "user"
+    assert data["cover"] is None
+    db.rpc.assert_not_called()
+
+
+def test_create_playlist_track_load_failure_discards_the_playlist():
+    db = _fake_create_with_tracks_db(rpc_error=APIError({"message": "deadlock"}))
+    _use_db(db)
+    _use_auth()
+
+    response = client.post("/playlists", json=_ai_body())
+
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "reason": "upstream_error"}
+    db.tables["playlists"].delete.return_value.eq.assert_called_once_with(
+        "id", _PLAYLIST_ID
+    )
+
+
+def test_create_playlist_track_load_timeout_discards_the_playlist():
+    db = _fake_create_with_tracks_db(rpc_error=httpx.ReadTimeout("timed out"))
+    _use_db(db)
+    _use_auth()
+
+    response = client.post("/playlists", json=_ai_body())
+
+    assert response.status_code == 504
+    assert response.json() == {"ok": False, "reason": "upstream_timeout"}
+    db.tables["playlists"].delete.return_value.eq.assert_called_once_with(
+        "id", _PLAYLIST_ID
+    )
+
+
+def test_create_playlist_order_key_conflict_discards_the_playlist():
+    db = _fake_create_with_tracks_db(
+        rpc_data={"ok": False, "error": "order_key_conflict"}
+    )
+    _use_db(db)
+    _use_auth()
+
+    response = client.post("/playlists", json=_ai_body())
+
+    assert response.status_code == 409
+    assert response.json() == {"ok": False, "reason": "order_key_conflict"}
+    db.tables["playlists"].delete.return_value.eq.assert_called_once_with(
+        "id", _PLAYLIST_ID
+    )
+
+
+def test_create_playlist_failed_discard_keeps_the_original_error_and_logs_it(caplog):
+    db = _fake_create_with_tracks_db(
+        rpc_error=httpx.ReadTimeout("timed out"),
+        delete_error=APIError({"message": "connection refused"}),
+    )
+    _use_db(db)
+    _use_auth()
+
+    with caplog.at_level("ERROR", logger="services.playlist_service"):
+        response = client.post("/playlists", json=_ai_body())
+
+    assert response.status_code == 504
+    assert response.json() == {"ok": False, "reason": "upstream_timeout"}
+    discard_logs = [r for r in caplog.records if r.name == "services.playlist_service"]
+    assert len(discard_logs) == 1
+    assert _PLAYLIST_ID in discard_logs[0].getMessage()
+    assert "connection refused" not in discard_logs[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"source": "x"},
+        {"cover": {"family": "x", "hue": 0}},
+        {"cover": {"family": "noche", "hue": 31}},
+        {"cover": {"family": "noche", "hue": -31}},
+        {"cover": {"family": "noche", "hue": 1.5}},
+        {"cover": {"family": "noche", "hue": "x"}},
+        {"cover": {"family": "noche"}},
+        {"source": "user"},
+        {"cover": None},
+        {"tracks": []},
+        {"tracks": [{**_ADD_ONE_BODY, "track_id": f"t{i}"} for i in range(201)]},
+        {
+            "tracks": [
+                {k: v for k, v in _ADD_ONE_BODY.items() if k != "duration_seconds"}
+            ]
+        },
+        {"tracks": [{**_ADD_ONE_BODY, "artists": [{"name": "No id", "id": None}]}]},
+    ],
+)
+def test_create_playlist_rejects_an_invalid_source_cover_or_tracks(overrides):
+    db = _fake_create_with_tracks_db()
+    _use_db(db)
+    _use_auth()
+
+    response = client.post("/playlists", json=_ai_body(**overrides))
+
+    assert response.status_code == 422
+    assert response.json() == {"ok": False, "reason": "invalid_request"}
+    db.table.assert_not_called()
+    db.rpc.assert_not_called()
+
+
+@pytest.mark.parametrize("hue", [-30, 30])
+def test_create_playlist_accepts_hue_at_minus_30_and_30(hue):
+    row = {**_AI_PLAYLIST_ROW, "cover_hue": hue}
+    db = _fake_create_with_tracks_db(insert_rows=[row])
+    _use_db(db)
+    _use_auth()
+
+    response = client.post(
+        "/playlists", json=_ai_body(cover={"family": "noche", "hue": hue})
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["cover"] == {"family": "noche", "hue": hue}
+
+
+def test_list_playlists_items_carry_source_and_cover():
+    db = _fake_list_db(data=[_AI_PLAYLIST_ROW, _PLAYLIST_ROW], count=2)
+    _use_db(db)
+    _use_auth()
+
+    response = client.get("/playlists")
+
+    assert response.status_code == 200
+    items = response.json()["data"]["items"]
+    assert (items[0]["source"], items[0]["cover"]) == ("ai", _AI_COVER)
+    assert (items[1]["source"], items[1]["cover"]) == ("user", None)
+
+
+def test_get_playlist_carries_the_cover_of_an_ai_playlist():
+    # The detail rebuilds the playlist from model_dump(): the folded cover
+    # must survive that round trip.
+    db = _fake_playlist_detail_db(playlist_rows=[_AI_PLAYLIST_ROW], track_count=2)
+    _use_db(db)
+    _use_auth()
+
+    response = client.get(f"/playlists/{_PLAYLIST_ID}")
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["source"] == "ai"
+    assert data["cover"] == _AI_COVER
+
+
+def test_update_playlist_returns_source_and_cover():
+    updated = {**_AI_PLAYLIST_ROW, "title": "Later"}
+    db = _fake_update_db(get_data=[_AI_PLAYLIST_ROW], update_data=[updated])
+    _use_db(db)
+    _use_auth()
+
+    response = client.patch(f"/playlists/{_PLAYLIST_ID}", json={"title": "Later"})
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert (data["source"], data["cover"]) == ("ai", _AI_COVER)
+
+
+def test_update_playlist_ignores_source_and_cover_in_the_body():
+    db = _fake_update_db(get_data=[_AI_PLAYLIST_ROW], update_data=[_AI_PLAYLIST_ROW])
+    _use_db(db)
+    _use_auth()
+
+    response = client.patch(
+        f"/playlists/{_PLAYLIST_ID}",
+        json={"title": "Late night", "source": "user", "cover": None},
+    )
+
+    assert response.status_code == 200
+    db.table.return_value.update.assert_called_once_with({"title": "Late night"})
+    assert response.json()["data"]["source"] == "ai"
+
+
+def test_get_liked_playlist_is_always_user_without_cover():
+    db = _fake_liked_detail_db(
+        total_count=2,
+        oldest_created_at=_LIKE_ONE_ROW["created_at"],
+        latest_created_at=_LIKE_TWO_ROW["created_at"],
+        duration_total=420,
+    )
+    _use_db(db)
+    _use_auth()
+
+    response = client.get("/playlists/liked")
+
+    data = response.json()["data"]
+    assert (data["source"], data["cover"]) == ("user", None)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {**_PLAYLIST_ROW, "source": "x"},
+        {**_AI_PLAYLIST_ROW, "cover_hue": None},
+    ],
+)
+def test_playlist_row_with_an_unknown_source_or_half_cover_is_upstream_error(row):
+    db = _fake_playlist_detail_db(playlist_rows=[row])
+    _use_db(db)
+    _use_auth()
+
+    response = client.get(f"/playlists/{_PLAYLIST_ID}")
+
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "reason": "upstream_error"}

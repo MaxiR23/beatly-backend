@@ -3641,6 +3641,86 @@ on purpose are not migrations and do not live here: they live in
   PostgREST cannot find the table or the function, `NOTIFY pgrst, 'reload
   schema';` (see `035`).
 
+- `054_playlists_source_and_ai_cover.sql` — adds `playlists.source` (`text NOT
+  NULL DEFAULT 'user'`), `cover_family` (`text`) and `cover_hue` (`smallint`)
+  for the playlists an AI makes on the device (#250, ADR 030), and replaces the
+  view `public.library_entries` so it carries the cover. A user playlist has no
+  cover (both columns null); an AI playlist carries a family (one of eight
+  moods) and a hue shift between -30 and 30. Five named CHECKs, the net under
+  the Python validation of `POST /playlists`: `playlists_source_check`
+  (`user`, `ai`), `playlists_cover_family_check` (the eight families),
+  `playlists_cover_hue_check` (`-30` to `30`), `playlists_cover_pair_check`
+  (family and hue both null or both set) and `playlists_cover_source_check` (a
+  cover only with `source = 'ai'`). An AI playlist without a cover is valid in
+  the database; the 422 for it is the model's. Existing rows get `'user'`
+  without a table rewrite (a constant default) and null covers; adding the
+  CHECKs scans the table once under `ACCESS EXCLUSIVE`, briefly. The view
+  (defined only in `035`) gets `cover_family` and `cover_hue` at the end of
+  both branches (typed nulls on the saved-items branch) with `CREATE OR
+  REPLACE VIEW`: the nine existing columns keep name, type and order, the
+  grants of `035` stay (`anon` without `SELECT`, `authenticated` with `SELECT`
+  only) and `WITH (security_invoker = true)` is repeated because a replace sets
+  the options to the ones it lists. The view's `source` keeps its meaning (own
+  vs saved) and is not `playlists.source`. No table privilege or policy
+  changes: the policies of `playlists` are per row. No guards,
+  `BEGIN`/`COMMIT`. Normal migration: live and new database, after `053`.
+
+  Deployment order: apply it BEFORE the code, critical. The code without `054`
+  answers 502 on `POST /playlists` (the insert sends `source`, PostgREST
+  `PGRST204`), on `GET /playlists`, `GET /playlists/{id}`, `PATCH`, `DELETE`
+  and the track routes that go through `_get_editable_playlist` (a select of
+  columns that do not exist, `42703`), on `GET /library` (the view lacks the
+  columns) and on `GET /public/playlists/{id}`. `054` without the code
+  breaks nothing.
+
+  Rollback (code first; then, with no `ai` row to keep): `BEGIN; DROP VIEW
+  public.library_entries;` plus the `CREATE VIEW` and the three
+  `REVOKE`/`GRANT` of `035` as they are, plus `ALTER TABLE public.playlists
+  DROP COLUMN cover_hue, DROP COLUMN cover_family, DROP COLUMN source;
+  COMMIT;` (the CHECKs go with their columns). `CREATE OR REPLACE` cannot
+  remove columns from a view, which is why the rollback is `DROP` + `CREATE`.
+
+  No query is needed before applying: an existing column or constraint name
+  makes the `ALTER TABLE` fail, and `CREATE OR REPLACE VIEW` refuses to run if
+  the nine existing columns of the view differ in name, type or order, so the
+  file fails whole instead of landing on drift.
+
+  Confirmation query, after applying (one query):
+
+  ```sql
+  select
+    (select string_agg(column_name || ':' || data_type || ':' || is_nullable || ':' || coalesce(column_default, '-'), ', ' order by ordinal_position)
+       from information_schema.columns
+       where table_schema = 'public' and table_name = 'playlists' and ordinal_position > 7) as new_columns,
+    (select string_agg(conname || '=' || pg_get_constraintdef(oid), ' | ' order by conname)
+       from pg_constraint
+       where conrelid = 'public.playlists'::regclass and contype = 'c') as checks,
+    (select string_agg(column_name || ':' || data_type, ', ' order by ordinal_position)
+       from information_schema.columns
+       where table_schema = 'public' and table_name = 'library_entries') as view_columns,
+    (select reloptions from pg_class where oid = 'public.library_entries'::regclass) as view_options,
+    has_table_privilege('anon', 'public.library_entries', 'SELECT') as view_anon,
+    has_table_privilege('authenticated', 'public.library_entries', 'SELECT') as view_authenticated,
+    (select count(*) from public.playlists where source <> 'user' or cover_family is not null or cover_hue is not null) as non_default_rows;
+  ```
+
+  Expected, exactly one row: `new_columns` = `source:text:NO:'user'::text,
+  cover_family:text:YES:-, cover_hue:smallint:YES:-`; `checks` =
+  `playlists_cover_family_check=CHECK ((cover_family = ANY (ARRAY['energia'::text,
+  'calma'::text, 'fiesta'::text, 'nostalgia'::text, 'noche'::text,
+  'melancolia'::text, 'calle'::text, 'verano'::text]))) |
+  playlists_cover_hue_check=CHECK (((cover_hue >= '-30'::integer) AND
+  (cover_hue <= 30))) | playlists_cover_pair_check=CHECK (((cover_family IS
+  NULL) = (cover_hue IS NULL))) | playlists_cover_source_check=CHECK
+  (((cover_family IS NULL) OR (source = 'ai'::text))) |
+  playlists_source_check=CHECK ((source = ANY (ARRAY['user'::text,
+  'ai'::text])))`; `view_columns` = the nine from before plus `,
+  cover_family:text, cover_hue:smallint`; `view_options` =
+  `{security_invoker=true}`; `view_anon` = `f`; `view_authenticated` = `t`;
+  `non_default_rows` = `0` (until the first AI playlist). If the routes log
+  that PostgREST cannot see the columns, `NOTIFY pgrst, 'reload schema';` (see
+  `035`).
+
 ## INCOMPLETE — pending for the "schema in the repo" batch
 
 Two of the three gaps this section used to list were closed by

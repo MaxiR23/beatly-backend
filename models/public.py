@@ -158,8 +158,9 @@ class PublicPlaylist(BaseModel):
 class PublicGenrePlaylist(PublicPlaylist):
     # Everything PublicPlaylist has, plus the curated cover art that only
     # a genre playlist carries (genre_playlists.thumbnail_url). A user
-    # playlist's table has no cover column at all, so this field does not
-    # exist on PublicPlaylist -- adding it there as an always-null field
+    # playlist's table has no cover image (cover_family and cover_hue, 054,
+    # describe a cover the app draws and are not exposed in the share), so
+    # this field does not exist on PublicPlaylist -- adding it there as an always-null field
     # would be the same antipattern models/artist.py already rejects for
     # ArtistRelease ("always returning them would tell the client
     # something that is never true"). `thumbnails` is the mosaic and is
