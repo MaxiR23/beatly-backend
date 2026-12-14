@@ -95,6 +95,52 @@ def cache_set(cache: CacheClient, key: str, value: BaseModel, *, ttl: int) -> No
         logger.warning("cache write failed key=%s: %s", key, type(exc).__name__)
 
 
+# The batch helpers exist so a request that reads or writes many keys costs
+# one Redis round trip instead of one per key: with a hanging Redis every
+# round trip can take the socket timeout, and ADR 006 accepts two per request.
+# Same fail-open semantics as cache_get and cache_set.
+def cache_get_many(
+    cache: CacheClient, keys: list[str], model: type[ModelT]
+) -> list[ModelT | None]:
+    if not keys:
+        return []
+    try:
+        raws = cache.mget(keys)
+    # Same reasoning as cache_get: it returns what a miss returns and the
+    # WARNING stays. Only the class name is logged.
+    except RedisError as exc:
+        logger.warning("cache read failed keys=%d: %s", len(keys), type(exc).__name__)
+        return [None] * len(keys)
+
+    values: list[ModelT | None] = []
+    for key, raw in zip(keys, raws, strict=True):
+        if raw is None:
+            values.append(None)
+            continue
+        try:
+            values.append(model.model_validate_json(raw))
+        except ValidationError as exc:
+            logger.warning("cache read failed key=%s: %s", key, type(exc).__name__)
+            values.append(None)
+    return values
+
+
+def cache_set_many(
+    cache: CacheClient, values: dict[str, BaseModel], *, ttl: int
+) -> None:
+    if not values:
+        return
+    try:
+        pipe = cache.pipeline(transaction=False)
+        for key, value in values.items():
+            pipe.set(key, value.model_dump_json(), ex=ttl)
+        pipe.execute()
+    except RedisError as exc:
+        logger.warning(
+            "cache write failed keys=%d: %s", len(values), type(exc).__name__
+        )
+
+
 def cache_ttl(cache: CacheClient, key: str) -> int | None:
     # None means "freshness unknown", which the router turns into no-store.
     # Same reasoning as cache_get: it is not an empty value hiding data,

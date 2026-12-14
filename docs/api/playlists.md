@@ -11,14 +11,43 @@ Creates a playlist owned by the authenticated user.
 | Database timed out | 504 | `ok: false`, `reason: "upstream_timeout"` |
 
 Required fields: `title`, between 1 and 200 characters. Optional:
-`description`, stored as given or null if omitted, and `is_public`,
-false if omitted. `owner_id`, `created_at` and `updated_at` are
-server-managed.
+`description`, stored as given or null if omitted, `is_public`, false if
+omitted, and `source`, `cover` and `tracks`, below. `owner_id`, `created_at`
+and `updated_at` are server-managed.
+
+- `source`: `"user"` (default) or `"ai"`, who made the playlist. It is set
+  here and cannot be changed afterwards.
+- `cover`: `{"family": ..., "hue": ...}` or null. `family` is one of
+  `energia`, `calma`, `fiesta`, `nostalgia`, `noche`, `melancolia`, `calle`,
+  `verano`; `hue` is an integer from -30 to 30. They always go together. A
+  `source: "ai"` playlist requires `cover` and a `source: "user"` playlist
+  must not send one: either mismatch is 422 `invalid_request`.
+- `tracks`: optional, 1 to 200 items of the same shape as the items of
+  `POST /playlists/{playlist_id}/tracks/bulk` (full metadata, `track_id` and
+  `duration_seconds` required), allowed for any `source`. They are loaded
+  right after the playlist is created, in the order sent, a track repeated
+  in the list once. An empty list is 422. Without `tracks` nothing changes:
+  the playlist is created empty.
+
+Extra cases when `tracks` is sent:
+
+| Case | Status | Body |
+|---|---|---|
+| Track load conflicted on the order key three times | 409 | `ok: false`, `reason: "order_key_conflict"` |
+
+If loading the tracks fails (this 409, a 502 or a 504), the playlist that
+was just created is deleted and the original error is the response, so a
+failed request does not leave a playlist behind. If that delete fails too,
+the original error is still the response and an empty or partial playlist
+can remain, visible and deletable by its owner.
 
 `data` is the created playlist: `id`, `owner_id`, `title`,
-`description`, `is_public`, `created_at` and `updated_at` — the same
-fields as an item of `GET /playlists` except `thumbnail_urls`.
-`description` can be null; no other field can be null.
+`description`, `is_public`, `created_at`, `updated_at`, `source` and `cover`
+(`{family, hue}`, or null for a user playlist) — the same fields as an item
+of `GET /playlists` except `thumbnail_urls`. `description` and `cover` can be
+null; no other field can be null. `updated_at` is the one of the insert: with
+`tracks`, loading them moves it afterwards, and `GET /playlists/{playlist_id}`
+gives the final value.
 
 The playlist is always owned by the caller's user id from the auth
 token; any `owner_id` sent in the body is ignored. Unknown fields are
@@ -56,9 +85,11 @@ editing a playlist bumps `updated_at`, so ordering by it would move a
 playlist mid-walk and make a paginated client skip or repeat rows.
 
 Each playlist has `id`, `owner_id`, `title`, `description`, `is_public`,
-`created_at` and `updated_at`. `description` can be null; no other field
-can be null. A playlist stored with a null `is_public` — possible only
-for rows predating this domain — reads back as false. This endpoint
+`created_at`, `updated_at`, `source` (`"user"` or `"ai"`) and `cover`
+(`{family, hue}` for an AI playlist, null otherwise). `description` and
+`cover` can be null; no other field can be null. A playlist stored with a
+null `is_public` — possible only for rows predating this domain — reads back
+as false. This endpoint
 returns the playlists themselves, without their tracks — use
 `GET /playlists/{playlist_id}/tracks` for those.
 
@@ -71,7 +102,8 @@ can come back with fewer than 4, or none, even if a later track has one
 (the same `get_user_playlist_thumbnails` RPC the public share uses). The
 mosaic of a whole page comes from a single read, and if that read fails
 the response is the existing 502/504 row above, never `[]`. There is no
-`thumbnail_url` on this endpoint: the `playlists` table has no cover. Each
+`thumbnail_url` on this endpoint: the `playlists` table has no cover image (`cover` is a drawing the app
+makes from a family and a hue). Each
 element of `thumbnail_urls` is 544 x 544 with smart crop, see [Image size](conventions.md#image-size).
 Each item also has `mosaic`: the 192 / 600 / 1320 tiers of every element of
 `thumbnail_urls`, same length and order, `[]` when it is, see [Image tiers](conventions.md#image-tiers).
@@ -274,7 +306,8 @@ language on it, and the client resolves the visible name (e.g. "Liked
 Songs") with its own i18n.
 
 `owner_id` is the caller's user id from the token. `is_public` is always
-`false` and `description` is always `null`. This playlist is not
+`false`, `description` is always `null`, `source` is always `"user"` and
+`cover` is always `null`. This playlist is not
 editable: it does not accept `PATCH`, `DELETE` or any of the
 `/playlists/{playlist_id}/tracks...` endpoints, all of which require a
 real uuid and would reject `"liked"` with 422 `invalid_request`.
@@ -375,8 +408,10 @@ also a 422. An empty body `{}` writes nothing and returns the playlist
 as it stands.
 
 `owner_id`, `created_at` and `updated_at` cannot be set by the client;
-`updated_at` is bumped by the database. Only `title`, `description` and
-`is_public` are editable — adding or reordering tracks is not part of
+`updated_at` is bumped by the database. `source` and `cover` cannot be
+changed either: they are ignored if sent in the body, like any unknown
+field, and the response carries the stored ones. Only `title`, `description`
+and `is_public` are editable — adding or reordering tracks is not part of
 this endpoint. Setting `is_public: true` publishes the title, the
 description, the full track list and the thumbnail mosaic to anyone who
 knows the playlist's uuid, with no token, via

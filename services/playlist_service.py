@@ -1,11 +1,18 @@
 # INFO: Reads and writes the authenticated user's playlists, and reads a public playlist by id with no user, in Supabase.
 
+import logging
 from datetime import UTC, datetime
 
 from fractional_indexing import generate_key_between, generate_n_keys_between
 from supabase import Client
 
-from core.exceptions import Conflict, InvalidRequest, NotFound, UpstreamError
+from core.exceptions import (
+    Conflict,
+    InvalidRequest,
+    NotFound,
+    UpstreamError,
+    UpstreamTimeout,
+)
 from core.pagination import (
     Cursor,
     PageRequest,
@@ -36,7 +43,12 @@ from models.playlists import (
 )
 from models.responses import PageBlock
 
-_COLUMNS = "id, owner_id, title, description, is_public, created_at, updated_at"
+logger = logging.getLogger(__name__)
+
+_COLUMNS = (
+    "id, owner_id, title, description, is_public, created_at, updated_at, "
+    "source, cover_family, cover_hue"
+)
 
 # created_at and not updated_at: trg_bump_playlist_updated_at
 # (db/migrations/009_triggers.sql) moves updated_at whenever title,
@@ -688,11 +700,19 @@ def _rpc_playlist_ids(response: object) -> list[str]:
 
 
 def create_playlist(
-    db: Client, owner_id: str, payload: CreatePlaylistRequest
+    db: Client, catalog_db: Client, owner_id: str, payload: CreatePlaylistRequest
 ) -> Playlist:
     with translate_upstream_errors():
-        # Spread first so an owner_id sent in the body is overwritten.
-        insert_payload = {**payload.model_dump(), "owner_id": owner_id}
+        # Explicit columns, owner_id last from the token: nothing in the body
+        # can overwrite it. The cover is stored flat (054).
+        insert_payload = {
+            **payload.model_dump(
+                include={"title", "description", "is_public", "source"}
+            ),
+            "cover_family": payload.cover.family if payload.cover else None,
+            "cover_hue": payload.cover.hue if payload.cover else None,
+            "owner_id": owner_id,
+        }
 
         response = db.table("playlists").insert(insert_payload).execute()
 
@@ -702,7 +722,51 @@ def create_playlist(
         if not response.data:
             raise UpstreamError()
 
-        return Playlist(**response.data[0])
+        playlist = Playlist(**response.data[0])
+
+    if payload.tracks:
+        _add_tracks_or_discard(db, catalog_db, owner_id, playlist.id, payload)
+
+    return playlist
+
+
+def _add_tracks_or_discard(
+    db: Client,
+    catalog_db: Client,
+    user_id: str,
+    playlist_id: str,
+    payload: CreatePlaylistRequest,
+) -> None:
+    try:
+        add_tracks(
+            db,
+            catalog_db,
+            user_id,
+            playlist_id,
+            BulkAddPlaylistTracksRequest(tracks=payload.tracks),
+        )
+    except Exception:
+        # Compensation (decision 4 of #250): the playlist was created by this
+        # same request, so a failed load must not leave it behind. The
+        # original error is re-raised unchanged; nothing is swallowed.
+        _discard_playlist(db, playlist_id)
+        raise
+
+
+def _discard_playlist(db: Client, playlist_id: str) -> None:
+    # The only except here that does not re-raise, and it hides nothing: the
+    # error the client gets is the original one, and a failed delete is left
+    # in the log with the id so the playlist can be cleaned by hand.
+    # playlist_tracks cascades (017), so a partial load goes with it.
+    try:
+        with translate_upstream_errors():
+            db.table("playlists").delete().eq("id", playlist_id).execute()
+    except (UpstreamError, UpstreamTimeout) as exc:
+        logger.error(
+            "playlist discard after a failed track load failed playlist_id=%s: %s",
+            playlist_id,
+            type(exc).__name__,
+        )
 
 
 def list_playlists(

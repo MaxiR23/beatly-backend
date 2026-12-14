@@ -17,6 +17,8 @@
 #   zero and negative values naming the field without echoing them, are read
 #   from the environment, and fail when connect + read or the request budget
 #   reach the client's 15 s
+# - The two ai_resolve_* fields default to 5 and 4.0, and reject a
+#   concurrency of 0 or 9 and a timeout of 0
 # - The two gzip_* fields default to 1024 and 6, reject out-of-range
 #   values naming the field without echoing them, and are read from the
 #   environment
@@ -621,3 +623,25 @@ def test_ingest_settings_are_read_from_the_environment(monkeypatch):
 
     assert settings.ingest_token.get_secret_value() == _INGEST_TOKEN
     assert settings.ingest_rpc_timeout == 120.0
+
+
+def test_ai_resolve_defaults():
+    settings = Settings(_env_file=None, **_SUPABASE_KWARGS)
+
+    assert settings.ai_resolve_concurrency == 5
+    assert settings.ai_resolve_search_timeout == 4.0
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("ai_resolve_concurrency", 0),
+        ("ai_resolve_concurrency", 9),
+        ("ai_resolve_search_timeout", 0),
+    ],
+)
+def test_ai_resolve_out_of_range_fails_settings(field, value):
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(_env_file=None, **{field: value}, **_SUPABASE_KWARGS)
+
+    assert field in str(exc_info.value)

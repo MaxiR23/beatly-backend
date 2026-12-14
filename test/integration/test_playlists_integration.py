@@ -4,6 +4,13 @@
 #
 # Tested:
 # - POST /playlists creates a playlist owned by the caller
+# - POST /playlists with source "ai", a cover and tracks (054, #250): the
+#   tracks read back in the order sent, GET /playlists/{id} and GET
+#   /playlists answer source and cover, PATCH keeps them, another user gets
+#   404; without source the playlist is "user" with a null cover
+# - The CHECKs of 054 on playlists reject an invalid source or cover (23514)
+#   and accept the hue limits; a row written without the new columns defaults
+#   to "user"
 # - GET /playlists lists the caller's playlists
 # - image / mosaic carry the 192 / 600 / 1320 tiers next to thumbnail_url /
 #   thumbnail_urls on GET /playlists, GET /playlists/{id}, the two track
@@ -52,6 +59,7 @@
 from uuid import uuid4
 
 import pytest
+from postgrest.exceptions import APIError
 
 from core.database import get_user_client
 from services.playlist_service import liked_track_ids, owned_playlist_track_ids
@@ -683,3 +691,145 @@ def test_liked_track_ids_returns_only_active_likes(client, make_user, track_payl
     result = liked_track_ids(get_user_client(user.token), user.user_id)
 
     assert result == frozenset({kept["track_id"]})
+
+
+# --- source and cover (054, #250) ---------------------------------------------
+
+
+_COVER = {"family": "noche", "hue": -12}
+
+
+def test_post_ai_playlist_with_tracks_reads_back_in_order(
+    client, make_user, track_payload
+):
+    user = make_user()
+    tracks = [track_payload() for _ in range(3)]
+
+    response = client.post(
+        "/playlists",
+        json={"title": "Late night", "source": "ai", "cover": _COVER, "tracks": tracks},
+        headers=user.headers,
+    )
+
+    assert response.status_code == 200
+    created = response.json()["data"]
+    assert created["source"] == "ai"
+    assert created["cover"] == _COVER
+    listed = client.get(f"/playlists/{created['id']}/track-ids", headers=user.headers)
+    assert listed.json()["data"]["items"] == [t["track_id"] for t in tracks]
+    detail = client.get(f"/playlists/{created['id']}", headers=user.headers)
+    assert detail.json()["data"]["source"] == "ai"
+    assert detail.json()["data"]["cover"] == _COVER
+    items = client.get("/playlists", headers=user.headers).json()["data"]["items"]
+    [item] = [i for i in items if i["id"] == created["id"]]
+    assert (item["source"], item["cover"]) == ("ai", _COVER)
+
+
+def test_post_playlist_without_source_is_user_without_cover(client, make_user):
+    user = make_user()
+
+    created = _create(client, user)
+
+    assert created["source"] == "user"
+    assert created["cover"] is None
+    detail = client.get(f"/playlists/{created['id']}", headers=user.headers)
+    assert detail.json()["data"]["source"] == "user"
+    assert detail.json()["data"]["cover"] is None
+
+
+def test_patch_ai_playlist_keeps_source_and_cover(client, make_user):
+    user = make_user()
+    created = _create(client, user, source="ai", cover=_COVER)
+
+    response = client.patch(
+        f"/playlists/{created['id']}",
+        json={"title": "Renamed", "source": "user", "cover": None},
+        headers=user.headers,
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["title"] == "Renamed"
+    assert (data["source"], data["cover"]) == ("ai", _COVER)
+
+
+def test_delete_ai_playlist_removes_it(client, make_user, admin):
+    user = make_user()
+    created = _create(client, user, source="ai", cover=_COVER)
+
+    response = client.delete(f"/playlists/{created['id']}", headers=user.headers)
+
+    assert response.status_code == 200
+    stored = admin.table("playlists").select("id").eq("id", created["id"])
+    assert stored.execute().data == []
+
+
+def test_another_user_gets_404_on_an_ai_playlist(client, make_user):
+    owner = make_user()
+    other = make_user()
+    created = _create(client, owner, source="ai", cover=_COVER)
+
+    response = client.get(f"/playlists/{created['id']}", headers=other.headers)
+
+    assert response.status_code == 404
+    assert response.json() == {"ok": False, "reason": "playlist_not_found"}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"source": "x"},
+        {"source": "ai", "cover_family": "x", "cover_hue": 0},
+        {"source": "ai", "cover_family": "noche", "cover_hue": 31},
+        {"source": "ai", "cover_family": "noche", "cover_hue": -31},
+        {"source": "user", "cover_family": "noche", "cover_hue": 0},
+        {"source": "ai", "cover_family": "noche"},
+        {"source": "ai", "cover_hue": 0},
+    ],
+)
+def test_playlists_checks_reject_invalid_source_and_cover(make_user, admin, fields):
+    user = make_user()
+
+    with pytest.raises(APIError) as caught:
+        admin.table("playlists").insert(
+            {"title": "Bad", "owner_id": user.user_id, **fields}
+        ).execute()
+
+    assert caught.value.code == "23514"
+
+
+@pytest.mark.parametrize("hue", [-30, 30])
+def test_playlists_checks_accept_the_hue_limits(make_user, admin, hue):
+    user = make_user()
+
+    rows = (
+        admin.table("playlists")
+        .insert(
+            {
+                "title": "Edge",
+                "owner_id": user.user_id,
+                "source": "ai",
+                "cover_family": "noche",
+                "cover_hue": hue,
+            }
+        )
+        .execute()
+        .data
+    )
+
+    assert rows[0]["cover_hue"] == hue
+
+
+def test_existing_style_row_defaults_to_user(make_user, admin):
+    user = make_user()
+
+    rows = (
+        admin.table("playlists")
+        .insert({"title": "Old", "owner_id": user.user_id})
+        .execute()
+        .data
+    )
+
+    assert rows[0]["source"] == "user"
+    assert rows[0]["cover_family"] is None
+    assert rows[0]["cover_hue"] is None

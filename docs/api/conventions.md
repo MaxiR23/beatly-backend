@@ -65,7 +65,7 @@ here" from "navigation error".
 | `track_not_found` | 404 | No track on the external provider matches the given id, as reported by its own playability status. Also returned when the requested track does not meet the [track artists rule](#track-artists) (`GET /tracks/{id}/upnext`, `GET /public/tracks/{id}`) |
 | `genre_not_found` | 404 | No genre matches the given slug. Returned by `GET /genres/{slug}/playlists` and `GET /genres/{slug}/categories`, and by `POST /ingest/genres` when a slug of the body matches no genre; nothing is written |
 | `too_few_artists` | 422 | `POST /onboarding/complete`: fewer than 5 of the artists sent exist after skipping the ones the external provider confirms are gone; nothing was written |
-| `rate_limited` | 429 | Too many requests from this user in a short window. Returned by `POST /errors/playback` past its per-user cap; nothing was stored |
+| `rate_limited` | 429 | Too many requests from this user in a short window. Returned by `POST /errors/playback` past its per-user cap (nothing was stored), by `POST /ai/resolve-tracks` past 20 requests per hour, and by `POST /ai/feedback` past 30 per hour (nothing was stored) |
 
 ## Time limits
 
@@ -98,6 +98,8 @@ and, for the 27 calls of the sections,
 `POST /onboarding/complete` does the same for the ids outside the curated
 list, 4 at a time under the same budget: see
 [onboarding](onboarding.md#time).
+`POST /ai/resolve-tracks` makes one search per distinct item, 5 at a time,
+under the same budget and with each search bounded to 4 s: see [ai](ai.md).
 `POST /onboarding/similar` makes a single call (the artist's page; none with the
 page cached, two for an artist the provider confirms does not exist) under the
 same budget: see [onboarding](onboarding.md#provider-calls-and-time).
@@ -219,7 +221,7 @@ four categories, by domain and not by HTTP method.
 | Served from the server-side cache: `/search`, `/album/{id}`, `/artist/{id}`, the other three `/tracks/{id}/...` endpoints, and `/public/album/{id}`, `/public/artist/{id}`, `/public/tracks/{id}` | `max-age=<N>` |
 | `/tracks/{id}/upnext`, served from the server-side cache but filtered per caller | `private, max-age=<N>` |
 | User data: `/library`, `/likes`, `/playlists`, `/profile`, `/bug-reports`, `/plays`, `/recents`, `/recommendations`, `/onboarding`, for every method | `private, no-cache` |
-| Everything else (`/genres`, `/genre-playlists`, `/releases`, `/errors`, `/ingest`, `/public/playlists/{id}`, `/public/genre-playlists/{id}`, `/health`) | `no-store` |
+| Everything else (`/ai`, `/genres`, `/genre-playlists`, `/releases`, `/errors`, `/ingest`, `/public/playlists/{id}`, `/public/genre-playlists/{id}`, `/health`) | `no-store` |
 
 `N` is the time the server-side cache entry has left, in whole seconds,
 not the operation's full TTL. A client that keeps the response for `N`

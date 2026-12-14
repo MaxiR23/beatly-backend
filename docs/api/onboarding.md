@@ -148,7 +148,9 @@ not `RECOMMENDATIONS_PARALLEL_CALLS`. That module keeps its own copy of
 `_ARTIST_ID`, `_fetch_artist_or_none`, `_skip_if_confirmed_missing`, `_parallel` and
 `_in_worker` from `services/recommendations_service.py`: extracting them would
 change `recommendations_service` and break the monkeypatch targets of its
-tests. Moving them to `core/` is left for a separate issue. Only the
+tests. `core/parallel.py` now exists (`run_parallel`), used only by
+`POST /ai/resolve-tracks`; making the two service copies use it is still left
+for a separate issue. Only the
 ids outside the curated list cost a call. Measured against the provider with
 ids outside the list and nothing cached, three runs each, the call being
 `/artist/{id}`'s page (seconds):

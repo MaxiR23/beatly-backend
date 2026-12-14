@@ -65,6 +65,23 @@ def find_artist(provider: SearchProvider, q: str) -> SearchArtist | None:
         return _map_artist(_rows("artist", _first_row(rows)))
 
 
+def song_rows(rows: object) -> list[tuple[dict, SearchSong]]:
+    # The songs of one provider answer mapped exactly as GET /search maps
+    # them, each next to its raw row (POST /ai/resolve-tracks reads
+    # videoType, which SearchSong does not carry). Same rules: a payload
+    # that is not a list, or rows that all fell for their format, is a 502.
+    valid = _rows("song", rows)
+    mapped = [(row, _map_song(row)) for row in valid]
+    excluded = sum(1 for _, song in mapped if song is _EXCLUDED)
+    songs = [
+        (row, song)
+        for row, song in mapped
+        if song is not None and song is not _EXCLUDED
+    ]
+    _require_survivors("song", rows, [song for _, song in songs], excluded=excluded)
+    return songs
+
+
 def _fetch_search(provider: SearchProvider, q: str) -> SearchResult:
     with translate_upstream_errors():
         artist_rows = provider_search(provider, q, filter="artists", limit=1)

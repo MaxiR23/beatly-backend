@@ -21,6 +21,9 @@
 #   not made
 # - clear_provider_deadline leaves no deadline and the enclosing one is
 #   restored
+# - provider_call_deadline shortens the deadline in force to the sooner of
+#   its own, never extends it, uses its own with no deadline, and restores
+#   the previous one on exit
 # - Outside a request there is no deadline, and provider_deadline restores it
 # - build_provider_session reads the four settings
 #
@@ -45,6 +48,7 @@ from core.provider_session import (
     _clipped,
     build_provider_session,
     clear_provider_deadline,
+    provider_call_deadline,
     provider_deadline,
 )
 from core.search_provider import SearchProvider
@@ -292,3 +296,37 @@ def test_build_provider_session_reads_the_settings_values(monkeypatch):
 
     assert adapter.calls[0]["timeout"] == (1.5, 2.5)
     assert session._slow_threshold == 0.5
+
+
+def test_provider_call_deadline_shortens_the_deadline_in_force(monkeypatch):
+    monkeypatch.setattr(provider_session, "_now", FakeClock(1000.0))
+
+    with provider_deadline(12):
+        with provider_call_deadline(4):
+            assert provider_session._current_deadline() == 1004.0
+        assert provider_session._current_deadline() == 1012.0
+
+
+def test_provider_call_deadline_never_extends_a_closer_deadline(monkeypatch):
+    monkeypatch.setattr(provider_session, "_now", FakeClock(1000.0))
+
+    with provider_deadline(3), provider_call_deadline(4):
+        assert provider_session._current_deadline() == 1003.0
+
+
+def test_provider_call_deadline_without_a_deadline_uses_its_own(monkeypatch):
+    monkeypatch.setattr(provider_session, "_now", FakeClock(1000.0))
+
+    with provider_call_deadline(4):
+        assert provider_session._current_deadline() == 1004.0
+    assert provider_session._current_deadline() is None
+
+
+def test_provider_call_deadline_has_its_own_holder(monkeypatch):
+    monkeypatch.setattr(provider_session, "_now", FakeClock(1000.0))
+
+    with provider_deadline(12):
+        with provider_call_deadline(4):
+            clear_provider_deadline()
+            assert provider_session._current_deadline() is None
+        assert provider_session._current_deadline() == 1012.0

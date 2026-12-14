@@ -2,10 +2,11 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, computed_field
+from pydantic import BaseModel, computed_field, model_validator
 
 from core.thumbnails import image_tiers, mosaic_tiers
 from models.images import ImageTiers
+from models.playlists import PlaylistCover, fold_cover_columns
 
 # Mirrors library_items_kind_check (046), so a value outside the CHECK is a
 # 422 instead of a 502.
@@ -47,6 +48,14 @@ class LibraryEntry(BaseModel):
     source: str
     # Always present, never null; [] when the entry has no mosaic (#160).
     thumbnail_urls: list[str]
+    # Not null only on an own playlist made by an AI (054). Not the same as
+    # source, which here means own vs saved.
+    cover: PlaylistCover | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fold_cover(cls, data: object) -> object:
+        return fold_cover_columns(data)
 
     @computed_field
     @property

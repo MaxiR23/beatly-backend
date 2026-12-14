@@ -28,8 +28,12 @@ _OPTIONAL_COLUMNS = ("thumbnail_url", "artist", "artist_id", "album_id", "album_
 # row_id and added_at are not part of LibraryEntry -- build_page() reads
 # both off each row to decode/encode cursors and to pick the tiebreaker,
 # and they are dropped before the row reaches LibraryEntry(**row). user_id
-# is not selected: it is only a filter here, never returned.
-_ENTRY_COLUMNS = "row_id, kind, source, id, title, thumbnail_url, subtitle, added_at"
+# is not selected: it is only a filter here, never returned. cover_family and
+# cover_hue (054) are folded into LibraryEntry.cover by the model.
+_ENTRY_COLUMNS = (
+    "row_id, kind, source, id, title, thumbnail_url, subtitle, added_at, "
+    "cover_family, cover_hue"
+)
 
 # A single order over the unified view: added_at desc, row_id as the
 # tiebreaker. row_id is playlists.id or library_items.id depending on the

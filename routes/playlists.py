@@ -53,8 +53,9 @@ def create_playlist_route(
     item: CreatePlaylistRequest,
     user_id: str = Depends(get_current_user_id),
     db: Client = Depends(get_user_db),  # noqa: B008
+    catalog_db: Client = Depends(get_db),  # noqa: B008
 ) -> ApiSuccess[Playlist]:
-    return ok_response(create_playlist(db, user_id, item))
+    return ok_response(create_playlist(db, catalog_db, user_id, item))
 
 
 @router.get("", response_model=ApiSuccess[Paginated[PlaylistListItem]])

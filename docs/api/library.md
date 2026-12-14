@@ -46,7 +46,7 @@ The first page (no cursor) always starts with a fixed entry:
 
     {"kind": "playlist", "id": "liked", "title": "liked",
      "thumbnail_url": null, "subtitle": null, "source": "liked",
-     "thumbnail_urls": [], "image": null, "mosaic": []}
+     "thumbnail_urls": [], "cover": null, "image": null, "mosaic": []}
 
 It is the same "liked songs" playlist `GET /playlists/liked` opens, it
 always exists — even with zero likes and an otherwise empty library —
@@ -67,7 +67,13 @@ and `title` are never null; `thumbnail_url` and `subtitle` can be.
 `thumbnail_urls` is always present and never null. Next to them, `image`
 (nullable, `null` when `thumbnail_url` is) and `mosaic` (the same length and
 order as `thumbnail_urls`, `[]` when it is) carry the 192 / 600 / 1320 tiers,
-see [Image tiers](conventions.md#image-tiers). `source` says where
+see [Image tiers](conventions.md#image-tiers). `cover` is always present:
+`{"family": ..., "hue": ...}` (the same shape as on `POST /playlists`) on an
+own playlist made by an AI, and `null` on everything else (an own user
+playlist, a saved item, the fixed entry). Its source is the playlist's own
+`source` (`"ai"`), which is not the entry's `source` below: the entry's
+`source` keeps saying own versus saved, and an AI playlist is `"user"` here
+like any other own playlist. `source` says where
 the entry came from and, together with `id`, where it opens:
 
 | `source` | Opens at | `id` is | `thumbnail_urls` |

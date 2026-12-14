@@ -14,6 +14,7 @@ from core.logging import setup_logging
 from core.provider_session import clear_provider_deadline, provider_deadline
 from models.responses import ApiSuccess, error_response, ok_response
 from routes.activity import plays_router, recents_router
+from routes.ai import router as ai_router
 from routes.album import router as album_router
 from routes.artist import router as artist_router
 from routes.bug_reports import router as bug_reports_router
@@ -143,6 +144,7 @@ app.include_router(recommendations_router)
 app.include_router(onboarding_router)
 app.include_router(releases_router)
 app.include_router(ingest_router)
+app.include_router(ai_router)
 
 
 @app.exception_handler(AppError)
