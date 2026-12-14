@@ -343,6 +343,15 @@ record described.
   and replaces the rows of each genre on its first ingest, so the rows that
   break the `041` CHECK disappear genre by genre. `VALIDATE CONSTRAINT` is
   still pending until none are left. `015` is not edited.
+- `025-recommendations-are-generated-inside-the-request-in-parallel.md`:
+  since #250 `core/parallel.py` exists (`run_parallel`) and
+  `POST /ai/resolve-tracks` uses it. The copies of the helper in
+  `recommendations_service` and `onboarding_service` are still there, and
+  unifying them is still pending. The rest of 025 stands.
+- `006-redis-failure-costs-two-timeouts-per-request.md`: `POST /ai/resolve-tracks` can pay up
+  to three Redis timeouts per request (limit, read, write), one more than 006
+  accepts; `030-ai-runs-on-the-device-and-the-back-only-resolves-songs-and-stores-feedback.md`
+  records that exception. The rest of 006 stands.
 
 ## Files
 
@@ -534,3 +543,12 @@ record described.
   shared helper, why the collector parses the raw page instead of the library
   parsers, and the abort rule (no cards, none passing, more than the back's
   limit, or fewer than half passing: `MIN_KEPT_RATIO = 0.5`).
+- `030-ai-runs-on-the-device-and-the-back-only-resolves-songs-and-stores-feedback.md` —
+  why the AI and its keys stay on the device and the back only looks songs up
+  (one songs search per item, audio only, matching artist and title), the bounded
+  exception that a failed search counts as not found and when it is a total
+  failure (502/504), the per-search timeout that shortens and never extends the
+  budget of 024, the per-user limits (a fixed window in Redis that fails open
+  for resolve, a count of rows for feedback), the batch cache, AI playlists
+  with an immutable `source` and cover and the compensation when one is created
+  with tracks, and why the feedback keeps the prompt during the beta.
