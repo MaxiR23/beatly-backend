@@ -145,6 +145,16 @@ an image has three tests built on the `color_checks` fixture: it carries the
 stored color, it reads no colors when there is nothing to read, and a failed
 read of the colors keeps the same body with `color: null`.
 
+The routes that hide unplayable tracks (search, up next, related and AI
+resolve) get their lookup from `test/conftest.py` too: an autouse fixture
+overrides `get_unplayable_db` with a `FakeUnplayableDb`, empty by default, so
+no mock test reaches a real database for it. A test asks for the
+`unplayable_db` fixture to block ids (`blocked`), to make the read fail
+(`error`, and `error_on_call` to fail only the Nth query of a batched
+lookup) or to see the ids of each query (`calls`). The fake raises an
+`AssertionError` for any other table or method. A wiring test
+(`test/test_unplayable_wiring.py`) pins which routes depend on it.
+
 The tests of the external provider session share their fakes (an adapter
 that stands in for the network and a clock moved by hand) in `test/fake_provider_http.py`. It is a plain
 helper module, imported as `from test.fake_provider_http import ...`, and not

@@ -92,6 +92,11 @@
 #   a hit and an upstream error send no-store
 # - Its Cache-Control is shortened to image_color_pending_max_age only while a
 #   color is pending or the color read failed (ColorChecks.shortens_cache_control)
+# - A song recorded as unplayable (ADR 031) is hidden from data.songs, in one
+#   query per request, with the order, artist and albums intact; no songs
+#   means no query; every song blocked is 200 with songs: []; a failed read
+#   serves the songs unfiltered (class name logged, never the text); the cache
+#   keeps the raw result and each read filters it
 #
 # What is covered:
 # - Happy path, filtered calls, ordering with and without a primary
@@ -111,6 +116,7 @@ import json
 import logging
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 import requests
 from fastapi.testclient import TestClient
@@ -1666,3 +1672,121 @@ def test_search_sends_full_ttl_when_every_color_is_stored(color_checks):
 
     assert response.status_code == 200, response.text
     assert response.headers.get("cache-control") == "max-age=3600"
+
+
+def test_search_failed_blocked_read_with_a_pending_color_still_sends_no_store(
+    color_checks, unplayable_db, monkeypatch
+):
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "image_color_pending_max_age", 5)
+    color_checks.db.color_for_all = None
+    unplayable_db.error = httpx.ConnectError("x")
+
+    response = _search()
+
+    assert response.status_code == 200, response.text
+    assert unplayable_db.calls
+    # The color cap only rewrites a plain max-age: no-store is not raised.
+    assert _cache_control(response) == ["no-store"]
+
+
+# --- Unplayable tracks (ADR 031) ------------------------------------------
+
+
+def _search_with_two_songs():
+    provider = _fake_provider(
+        artists=[_ARTIST_ROW],
+        songs=[_SONG_ROW, _SONG_ROW_OTHER],
+        albums=[_ALBUM_ROW],
+    )
+    _use_provider(provider)
+    _use_auth()
+    return client.get("/search", params={"q": "some query"})
+
+
+def test_search_hides_a_blocked_song(unplayable_db):
+    unplayable_db.blocked = {"song-1"}
+
+    response = _search_with_two_songs()
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert [song["track_id"] for song in data["songs"]] == ["song-2"]
+    assert data["artist"]["id"] == "artist-1"
+    assert [album["id"] for album in data["albums"]] == ["album-browse-1"]
+    # A lookup that worked keeps the normal max-age.
+    assert _cache_control(response) == ["max-age=3600"]
+
+
+def test_search_reads_the_blocked_tracks_once(unplayable_db):
+    _search_with_two_songs()
+
+    assert unplayable_db.calls == [["song-1", "song-2"]]
+
+
+def test_search_with_every_song_blocked_is_200_with_no_songs(unplayable_db):
+    unplayable_db.blocked = {"song-1", "song-2"}
+
+    response = _search_with_two_songs()
+
+    assert response.status_code == 200
+    assert response.json()["data"]["songs"] == []
+
+
+def test_search_with_no_songs_does_not_read_the_blocked_tracks(unplayable_db):
+    _use_provider(_fake_provider(artists=[_ARTIST_ROW], albums=[_ALBUM_ROW]))
+    _use_auth()
+
+    response = client.get("/search", params={"q": "some query"})
+
+    assert response.status_code == 200
+    assert response.json()["data"]["songs"] == []
+    assert unplayable_db.calls == []
+
+
+@pytest.mark.parametrize(
+    "error", [httpx.ConnectError("secret-detail"), httpx.ReadTimeout("secret-detail")]
+)
+def test_search_serves_the_songs_unfiltered_when_the_blocked_read_fails(
+    unplayable_db, error, caplog
+):
+    unplayable_db.blocked = {"song-1"}
+    unplayable_db.error = error
+
+    with caplog.at_level(logging.WARNING):
+        response = _search_with_two_songs()
+
+    assert response.status_code == 200
+    songs = response.json()["data"]["songs"]
+    assert [song["track_id"] for song in songs] == ["song-1", "song-2"]
+    # The list the lookup could not filter is not cached by anybody.
+    assert _cache_control(response) == ["no-store"]
+    assert "unplayable_tracks read failed" in caplog.text
+    assert type(error).__name__ in caplog.text
+    assert "secret-detail" not in caplog.text
+
+
+def test_search_caches_the_raw_result_and_filters_each_read(unplayable_db):
+    cache = _fake_cache()
+    _use_cache(cache)
+    unplayable_db.blocked = {"song-1"}
+
+    first = _search_with_two_songs()
+
+    cached = json.loads(cache.set.call_args.args[1])
+    assert [song["track_id"] for song in cached["songs"]] == ["song-1", "song-2"]
+    assert [s["track_id"] for s in first.json()["data"]["songs"]] == ["song-2"]
+
+    # A second request hits the cache and the track is unblocked by now.
+    cache.get.return_value = cache.set.call_args.args[1]
+    unplayable_db.blocked = set()
+    provider = _fake_provider()
+    _use_provider(provider)
+
+    second = client.get("/search", params={"q": "some query"})
+
+    assert second.status_code == 200
+    songs = second.json()["data"]["songs"]
+    assert [song["track_id"] for song in songs] == ["song-1", "song-2"]
+    provider.search.assert_not_called()

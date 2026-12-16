@@ -54,6 +54,12 @@ leave:
   by it. For `playlist`, `genre_playlist` and `liked`, the tracks of that
   playlist or of the caller's likes, reading at most 1000 tracks of the
   source (past that the filter is partial).
+- Tracks recorded as unplayable (see
+  [Unplayable tracks](errors.md#unplayable-tracks)), for every user. One
+  query reads them for the rest of the queue; the requested track is never
+  looked up, so it stays first even when it is blocked. If reading them
+  fails, the queue is returned without this filter, with the same status and
+  `Cache-Control: no-store` instead of `private, max-age`.
 
 The queue may come out shorter than 50: no more tracks are requested
 from the provider to make up for it.
@@ -71,7 +77,7 @@ max-age=<seconds left>` and not `no-cache`: the front pins the
 suggestions per source, and with `no-cache` it could ask for them again
 in the middle of a source and the list would change (what front #84
 fixed). A client that keeps the response for N seconds will not see a
-play recorded in between.
+play recorded in between, nor a track blocked in between.
 
 ## GET /tracks/{track_id}/lyrics
 
@@ -138,6 +144,18 @@ song item that reached the response through the other song-parsing
 branch would carry no `videoType` and would not enter `data.songs`.
 This is conservative and correct — only confirmed ATV items enter —
 but worth knowing if `data.songs` ever looks shorter than expected.
+
+A song recorded as unplayable (see
+[Unplayable tracks](errors.md#unplayable-tracks)) is left out of `data.songs`,
+after the server cache (which keeps the raw songs), so a new block shows
+without waiting for the TTL; a client that already holds the response sees it
+when its `max-age` ends. `data.songs` can come out empty (200). If reading the blocked
+tracks fails, the songs are returned unfiltered with the same status and
+`Cache-Control: no-store` instead of the `max-age`, so no client or proxy keeps
+the unfiltered list; the server cache is not touched and keeps the raw result
+with its TTL.
+`data.artists` and `data.albums` are not filtered. See
+`docs/adr/031-unplayable-tracks-are-global-and-hidden-after-the-cache.md`.
 
 `data.songs` **can include alternate official versions of the same
 track** (remasters, live versions, official instrumentals): these are
@@ -228,7 +246,7 @@ The successful response carries `Cache-Control: max-age=<seconds left>`
 caller), at most the operation's own TTL (the one above); see
 [Caching headers](conventions.md#caching-headers). On `/related` it is
 `min(N, IMAGE_COLOR_PENDING_MAX_AGE)` while an image color is pending (see
-[Color](conventions.md#color)); `/upnext` keeps its `private, max-age`. A `404 track_not_found` carries `no-store`.
+[Color](conventions.md#color)); `/upnext` keeps its `private, max-age`. When reading the blocked tracks fails (see [Unplayable tracks](errors.md#unplayable-tracks)) `/upnext` and `/related` go out as `no-store`. A `404 track_not_found` carries `no-store`.
 
 See `docs/adr/003-nonexistent-track-id-maps-to-track-not-found.md` for
 why a nonexistent `track_id` on `/tracks/*` responds 404, unlike

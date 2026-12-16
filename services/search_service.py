@@ -4,6 +4,7 @@ import logging
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
+from supabase import Client
 
 from core.cache import CacheClient, cache_get, cache_set, cache_ttl, hashed_key
 from core.exceptions import UpstreamError
@@ -17,6 +18,7 @@ from models.search import (
     SearchResult,
     SearchSong,
 )
+from services.unplayable_track_service import without_blocked
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,19 @@ _THUMBNAIL_SIZE = 544
 
 
 def search(
+    provider: SearchProvider, cache: CacheClient, unplayable_db: Client, q: str
+) -> tuple[SearchResult, int | None, bool]:
+    result, remaining = _search_cached(provider, cache, q)
+    # The cache keeps the raw result, shared by everybody; the blocked tracks
+    # are hidden from the output, so a new block or an unblock shows without
+    # waiting for the TTL (ADR 031). artist and albums are not touched.
+    # The last value is True when the blocked lookup failed and the songs are
+    # the unfiltered ones: the router sends no-store.
+    songs, lookup_failed = without_blocked(unplayable_db, result.songs)
+    return result.model_copy(update={"songs": songs}), remaining, lookup_failed
+
+
+def _search_cached(
     provider: SearchProvider, cache: CacheClient, q: str
 ) -> tuple[SearchResult, int | None]:
     # The only one of the eight operations keyed by hashed_key(), not

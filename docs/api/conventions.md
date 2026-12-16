@@ -237,7 +237,11 @@ front pins the suggestions per source and with `no-cache` it could ask for
 them again in the middle of a source and the list would change (front #84).
 If the
 server cannot determine how much time the entry has left, the response
-goes out as `no-store` instead.
+goes out as `no-store` instead. It also goes out as `no-store` when
+`/search`, `/tracks/{id}/upnext` or `/tracks/{id}/related` could not read the
+blocked tracks and returned the list unfiltered (see
+[Unplayable tracks](errors.md#unplayable-tracks)): the server cache keeps its
+entry, only the copy that the client or a proxy would keep is refused.
 
 One exception to `N`, in the `max-age=<N>` row only: while the response
 carries an image color that the server is still going to compute, including

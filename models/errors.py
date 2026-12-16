@@ -20,6 +20,11 @@ class PlaybackErrorRequest(BaseModel):
     error_code: str = Field(min_length=1, max_length=64)
     error_message: str = Field(min_length=1, max_length=1000)
     http_status: int | None = Field(default=None, ge=100, le=599)
+    # Stored in error_logs.playability_status; only login_required on stage
+    # resolve also blocks the track (ADR 031). Exact values, not cleaned.
+    unplayable_reason: Literal["login_required", "not_playable", "no_format"] | None = (
+        None
+    )
 
     # The text is stored and logged: without control characters there is no
     # line injection in the logs or in the dashboard. Runs before the length

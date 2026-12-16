@@ -63,10 +63,12 @@ class ResolveTracksResult(BaseModel):
     not_found: int
 
 
-class ResolvedTrack(BaseModel):
-    # The cached answer of one item. A legitimate "not found" is stored as
-    # track: null, so it is not searched again within the TTL.
-    track: SearchSong | None
+class ResolvedCandidates(BaseModel):
+    # The cached answer of one item: every song that matched, in the order of
+    # the provider, with no cap. An empty list is a legitimate "not found",
+    # stored so it is not searched again within the TTL. tracks has no default on purpose: an entry written before this
+    # shape ({"track": ...}) fails validation and reads as a cache miss.
+    tracks: list[SearchSong]
 
 
 class AiFeedbackRequest(BaseModel):

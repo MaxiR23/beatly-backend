@@ -32,6 +32,12 @@
 # What is covered:
 # - Fixtures and helpers only, no tests of its own
 #
+# - Every mock test gets a FakeUnplayableDb through the get_unplayable_db
+#   override (core/database.py), empty by default, so the lists that hide
+#   blocked tracks never reach a real database; it records the ids of each
+#   query (calls), can block ids (blocked) and can fail the read (error); any
+#   other table or method is an AssertionError
+#
 # Integration tests (marker integration) get neither the override nor the
 # stub from here: test/integration/conftest.py has its own.
 #
@@ -47,6 +53,7 @@ import pytest
 
 from app import app
 from core.config import settings
+from core.database import get_unplayable_db
 from core.image_color_dependency import get_image_color_db
 from services import image_color_service
 
@@ -254,6 +261,62 @@ class FakeImageColorDb:
                 }
                 claimed.append({"image_key": key})
         return claimed
+
+
+class _FakeUnplayableQuery:
+    # table("unplayable_tracks").select("track_id").in_("track_id", ids)
+    # .execute(): the only shape blocked_track_ids uses.
+    def __init__(self, db: FakeUnplayableDb, table: str):
+        assert table == "unplayable_tracks", f"unexpected table {table!r}"
+        self._db = db
+        self._ids: list[str] | None = None
+
+    def select(self, columns):
+        assert columns == "track_id", f"unexpected columns {columns!r}"
+        return self
+
+    def in_(self, column, ids):
+        assert column == "track_id", f"unexpected column {column!r}"
+        self._ids = list(ids)
+        return self
+
+    def execute(self):
+        assert self._ids is not None, "the lookup must filter by ids"
+        self._db.calls.append(self._ids)
+        # error_on_call: the 1-based query that fails (every one when None).
+        failing = self._db.error_on_call in (None, len(self._db.calls))
+        if self._db.error is not None and failing:
+            raise self._db.error
+        return SimpleNamespace(
+            data=[{"track_id": i} for i in self._ids if i in self._db.blocked]
+        )
+
+
+class FakeUnplayableDb:
+    def __init__(self):
+        self.blocked: set[str] = set()
+        self.calls: list[list[str]] = []
+        self.error: Exception | None = None
+        self.error_on_call: int | None = None
+
+    def table(self, name):
+        return _FakeUnplayableQuery(self, name)
+
+
+@pytest.fixture(autouse=True)
+def _unplayable_harness(request):
+    if request.node.get_closest_marker("integration"):
+        yield None
+        return
+    db = FakeUnplayableDb()
+    app.dependency_overrides[get_unplayable_db] = lambda: db
+    yield db
+    app.dependency_overrides.pop(get_unplayable_db, None)
+
+
+@pytest.fixture
+def unplayable_db(_unplayable_harness) -> FakeUnplayableDb:
+    return _unplayable_harness
 
 
 class DownloadStub:

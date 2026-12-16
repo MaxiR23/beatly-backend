@@ -3792,6 +3792,73 @@ on purpose are not migrations and do not live here: they live in
   drift to report. If the route logs that PostgREST cannot find the table,
   `NOTIFY pgrst, 'reload schema';` (see `035`).
 
+- `056_unplayable_tracks.sql` — creates `public.unplayable_tracks`, the global
+  list of tracks a user cannot play, and `public.record_unplayable_track(
+  p_track_id text, p_reason text) RETURNS integer`, its atomic upsert (#252,
+  ADR 031). `POST /errors/playback` with `stage = 'resolve'` and
+  `unplayable_reason = 'login_required'` records the track here, for everybody;
+  search songs, related, up next and AI resolve hide it. Columns `track_id`
+  (primary key `unplayable_tracks_pkey`), `reason`, `first_seen_at`,
+  `last_seen_at` and `report_count`. No CHECK on `reason` and no foreign key.
+  The function is one `INSERT ... ON CONFLICT DO UPDATE` (a repeated track
+  keeps `first_seen_at` and gets the new `reason`, `last_seen_at = now()` and
+  `report_count + 1`) and returns the new `report_count`. Privileges: RLS
+  enabled with no policy and `ALL` revoked from `anon` and `authenticated` (the
+  default privileges of `017`, lines 3110-3113 and 3120-3123, grant `ALL` on
+  new tables and functions to both; same precedent as `042`, `047`, `049`,
+  `053` and `055`); `service_role` keeps its `ALL`. The function is `SECURITY
+  INVOKER`, `VOLATILE`, `SET search_path TO 'public'`, with `PUBLIC`, `anon` and
+  `authenticated` revoked. A future `DROP` + `CREATE` of the function resets
+  the ACL and the `REVOKE`s must be repeated (`025`, `031`, `032`, `042`,
+  `047`, `049`, `052`). No guards, `BEGIN`/`COMMIT`. Normal migration: live and
+  new database, after `055`.
+
+  Deployment order: apply it BEFORE the code. The code without `056` answers
+  502 on a `POST /errors/playback` with stage `resolve` and `login_required`
+  (after storing the `error_logs` row), and the lists are served unfiltered
+  with a warning in the log; `056` without the code breaks nothing.
+
+  Unblocking a track is done by hand: `DELETE FROM public.unplayable_tracks
+  WHERE track_id = '...';`.
+
+  Rollback: `DROP FUNCTION public.record_unplayable_track(text, text); DROP
+  TABLE public.unplayable_tracks;` (the blocked list is lost).
+
+  No drift queries before applying: `056` only creates objects and replaces no
+  function, and a `CREATE` without guards already fails if the name exists.
+
+  Confirmation query, after applying (one query):
+
+  ```sql
+  select p.oid::regprocedure as function, p.prosecdef, p.provolatile, p.proconfig,
+         pg_get_function_result(p.oid) as result,
+         has_function_privilege('anon', p.oid, 'EXECUTE') as fn_anon,
+         has_function_privilege('authenticated', p.oid, 'EXECUTE') as fn_authenticated,
+         has_function_privilege('service_role', p.oid, 'EXECUTE') as fn_service_role,
+         exists(
+           select 1 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+           where a.grantee = 0
+         ) as fn_public,
+         c.relrowsecurity as rls,
+         (select count(*) from pg_policy where polrelid = c.oid) as policies,
+         has_table_privilege('anon', c.oid, 'SELECT,INSERT,UPDATE,DELETE') as tbl_anon,
+         has_table_privilege('authenticated', c.oid, 'SELECT,INSERT,UPDATE,DELETE') as tbl_authenticated,
+         has_table_privilege('service_role', c.oid, 'SELECT,INSERT,UPDATE,DELETE') as tbl_service_role,
+         (select count(*) from public.unplayable_tracks) as stored
+  from pg_proc p, pg_class c
+  where p.pronamespace = 'public'::regnamespace and p.proname = 'record_unplayable_track'
+    and c.oid = 'public.unplayable_tracks'::regclass;
+  ```
+
+  Expected, exactly one row: `record_unplayable_track(text,text)`, `prosecdef
+  = f`, `provolatile = v`, `proconfig = {search_path=public}`, `result =
+  integer`, `fn_anon = f`, `fn_authenticated = f`, `fn_service_role = t`,
+  `fn_public = f`, `rls = t`, `policies = 0`, `tbl_anon = f`,
+  `tbl_authenticated = f`, `tbl_service_role = t`, `stored = 0` (until the
+  first blocking report). Any other value is drift to report. If the routes log
+  that PostgREST cannot find the table or the function, `NOTIFY pgrst, 'reload
+  schema';` (see `035`).
+
 ## INCOMPLETE — pending for the "schema in the repo" batch
 
 Two of the three gaps this section used to list were closed by

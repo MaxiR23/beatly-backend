@@ -34,6 +34,7 @@ from models.track import (
 from services.activity_service import played_track_ids_since
 from services.genre_service import genre_playlist_track_ids
 from services.playlist_service import liked_track_ids, owned_playlist_track_ids
+from services.unplayable_track_service import blocked_track_ids, without_blocked
 
 # The provider's videoType value for a proper studio recording of a song
 # (as opposed to a music video, a user-uploaded clip, or an official-source
@@ -163,25 +164,35 @@ def get_personal_upnext(
     provider: SearchProvider,
     cache: CacheClient,
     db: Client,
+    unplayable_db: Client,
     user_id: str,
     track_id: str,
     source: UpNextSource | None,
-) -> tuple[TrackUpNext, int | None]:
+) -> tuple[TrackUpNext, int | None, bool]:
     # The cache keeps the raw queue, shared between users; the filter is
-    # applied afterwards, per caller, on a new model.
+    # applied afterwards, per caller, on a new model. The last value is True
+    # when the blocked lookup failed and the queue is not filtered by it: the
+    # router sends no-store.
     upnext, remaining = get_track_upnext(provider, cache, track_id)
     if len(upnext.tracks) <= 1:
-        return upnext, remaining
+        return upnext, remaining, False
 
-    excluded = played_track_ids_since(
-        db, user_id, datetime.now(UTC) - _RECENT_PLAYS_WINDOW, _RECENT_PLAYS_CAP
-    ) | _source_track_ids(db, user_id, source)
+    head, *rest = upnext.tracks
+    # The blocked tracks (ADR 031) are looked up for the rest only: the head
+    # is the track the client asked for and always stays.
+    blocked = blocked_track_ids(unplayable_db, (t.track_id for t in rest))
+    excluded = (
+        played_track_ids_since(
+            db, user_id, datetime.now(UTC) - _RECENT_PLAYS_WINDOW, _RECENT_PLAYS_CAP
+        )
+        | _source_track_ids(db, user_id, source)
+        | blocked.ids
+    )
 
     # The requested track always stays first; the rest keep the provider's
     # order. A queue that ends up shorter is accepted.
-    head, *rest = upnext.tracks
     kept = [t for t in rest if not _excluded(t, excluded, source)]
-    return TrackUpNext(tracks=[head, *kept]), remaining
+    return TrackUpNext(tracks=[head, *kept]), remaining, blocked.failed
 
 
 def _excluded(
@@ -277,6 +288,21 @@ def _fetch_lyrics(provider: SearchProvider, track_id: str) -> TrackLyricsResult:
 
 
 def get_track_related(
+    provider: SearchProvider,
+    cache: CacheClient,
+    unplayable_db: Client,
+    track_id: str,
+) -> tuple[TrackRelated, int | None, bool]:
+    related, remaining = _track_related_cached(provider, cache, track_id)
+    # The cache keeps the raw songs, shared by everybody; the blocked ones are
+    # hidden from the output (ADR 031). artists and albums are not touched.
+    # The last value is True when the blocked lookup failed and the songs are
+    # the unfiltered ones: the router sends no-store.
+    songs, lookup_failed = without_blocked(unplayable_db, related.songs)
+    return related.model_copy(update={"songs": songs}), remaining, lookup_failed
+
+
+def _track_related_cached(
     provider: SearchProvider, cache: CacheClient, track_id: str
 ) -> tuple[TrackRelated, int | None]:
     key = cache_key("related", track_id)
