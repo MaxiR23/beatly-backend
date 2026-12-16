@@ -46,6 +46,9 @@
 #   another user's public playlist and an unknown one, and skip unliked
 #   tracks
 #
+# - GET /playlists/{id}/tracks still lists a track recorded as unplayable
+#   (056, ADR 031): user playlists are not filtered
+#
 # What is covered:
 # - The queries and RPCs of these routes against the real schema, with RLS
 #   running as the caller
@@ -833,3 +836,19 @@ def test_existing_style_row_defaults_to_user(make_user, admin):
     assert rows[0]["source"] == "user"
     assert rows[0]["cover_family"] is None
     assert rows[0]["cover_hue"] is None
+
+
+def test_get_playlist_tracks_still_lists_a_blocked_track(
+    client, make_user, track_payload, admin
+):
+    user = make_user()
+    playlist, tracks = _playlist_with_tracks(client, user, track_payload, count=2)
+    admin.table("unplayable_tracks").insert(
+        {"track_id": tracks[0]["track_id"], "reason": "login_required"}
+    ).execute()
+
+    response = client.get(f"/playlists/{playlist['id']}/tracks", headers=user.headers)
+
+    assert response.status_code == 200
+    items = response.json()["data"]["items"]
+    assert [item["track_id"] for item in items] == [t["track_id"] for t in tracks]

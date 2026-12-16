@@ -31,6 +31,18 @@ cached before `data.artist.thumbnail_url` existed returns
 The successful response carries `Cache-Control: max-age=<seconds left>`,
 at most the operation's TTL (1 hour); see [Caching headers](conventions.md#caching-headers). It is `min(N, IMAGE_COLOR_PENDING_MAX_AGE)` while an image color is pending (see [Color](conventions.md#color)).
 
+A song recorded as unplayable (see [Unplayable tracks](errors.md#unplayable-tracks))
+is left out of `data.songs`. It is hidden after the server cache, which keeps
+the raw result, so a new block shows without waiting for the TTL; a client
+that already holds the response sees it when its `max-age` ends. The list can
+come out shorter or empty (200 with `songs: []`). If reading the blocked
+tracks fails, the songs are returned unfiltered with the same status and
+`Cache-Control: no-store` instead of the `max-age`, so no client or proxy keeps
+the unfiltered list; the server cache is not touched and keeps the raw result
+with its TTL. `data.artist`
+and `data.albums` are not filtered. See
+`docs/adr/031-unplayable-tracks-are-global-and-hidden-after-the-cache.md`.
+
 `q` is the only query parameter, and it is required (`min_length=1`).
 This endpoint does not accept `limit` or `cursor`: `songs` and `albums`
 are returned whole, exactly as the external provider's filtered search

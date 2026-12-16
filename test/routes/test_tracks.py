@@ -150,6 +150,13 @@
 #   queue; a queue of 0 or 1 tracks never reads the database
 # - Its Cache-Control is shortened to image_color_pending_max_age only while a
 #   color is pending or the color read failed (ColorChecks.shortens_cache_control)
+# - A track recorded as unplayable (ADR 031) is hidden from related.songs and
+#   from the queue after the first item of upnext, in one query per request
+#   with the ids of the rest (never the first one); the requested track stays
+#   even when blocked; every later track blocked leaves only the first; a
+#   queue of 0 or 1 tracks, an empty related and a 404 never read the blocked
+#   tracks; a failed read serves the list unfiltered; the caches keep the raw
+#   lists
 #
 # What is covered:
 # - Happy path, single-call contract, expected empty states (by a falsy
@@ -2918,3 +2925,212 @@ def test_get_related_shortens_cache_control_only_while_a_color_is_pending(
     color_checks,
 ):
     color_checks.shortens_cache_control(_request_related)
+
+
+def test_get_related_failed_blocked_read_with_a_pending_color_still_sends_no_store(
+    color_checks, unplayable_db, monkeypatch
+):
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "image_color_pending_max_age", 5)
+    color_checks.db.color_for_all = None
+    unplayable_db.error = httpx.ConnectError("x")
+
+    response = _request_related()
+
+    assert response.status_code == 200, response.text
+    assert unplayable_db.calls
+    # The color cap only rewrites a plain max-age: no-store is not raised.
+    assert response.headers.get_list("cache-control") == ["no-store"]
+
+
+# =============================================================================
+# Unplayable tracks (ADR 031)
+# =============================================================================
+
+
+def _get_related():
+    return client.get(f"/tracks/{_TRACK_ID}/related")
+
+
+def _related_ids(response):
+    return [song["track_id"] for song in response.json()["data"]["songs"]]
+
+
+def test_related_hides_a_blocked_song(unplayable_db):
+    unplayable_db.blocked = {"related-1"}
+    _use_provider(_fake_provider(related=_RELATED_SECTIONS))
+    _use_auth()
+
+    response = _get_related()
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert _related_ids(response) == ["related-2"]
+    assert data["artists"] == [_tiered(_MAPPED_RELATED_ARTIST_ONE)]
+    assert data["albums"] == [_tiered(_MAPPED_RELATED_ALBUM_ONE)]
+    assert unplayable_db.calls == [["related-1", "related-2"]]
+    # A lookup that worked keeps the normal max-age.
+    assert _cache_control(response) == ["max-age=43200"]
+
+
+def test_related_with_every_song_blocked_is_200_with_no_songs(unplayable_db):
+    unplayable_db.blocked = {"related-1", "related-2"}
+    _use_provider(_fake_provider(related=_RELATED_SECTIONS))
+    _use_auth()
+
+    response = _get_related()
+
+    assert response.status_code == 200
+    assert response.json()["data"]["songs"] == []
+
+
+def test_related_without_songs_does_not_read_the_blocked_tracks(unplayable_db):
+    _use_provider(_fake_provider(related=[]))
+    _use_auth()
+
+    response = _get_related()
+
+    assert response.status_code == 200
+    assert response.json()["data"]["songs"] == []
+    assert unplayable_db.calls == []
+
+
+def test_related_unknown_track_reads_no_blocked_tracks(unplayable_db):
+    _use_provider(
+        _fake_provider(
+            watch_error=PROVIDER_ERRORS[0]("No content returned by the server."),
+            song={"playabilityStatus": {"status": "ERROR"}},
+        )
+    )
+    _use_auth()
+
+    response = _get_related()
+
+    assert response.status_code == 404
+    assert unplayable_db.calls == []
+
+
+def test_related_serves_the_songs_unfiltered_when_the_blocked_read_fails(
+    unplayable_db, caplog
+):
+    unplayable_db.blocked = {"related-1"}
+    unplayable_db.error = httpx.ConnectError("secret-detail")
+    _use_provider(_fake_provider(related=_RELATED_SECTIONS))
+    _use_auth()
+
+    response = _get_related()
+
+    assert response.status_code == 200
+    assert _related_ids(response) == ["related-1", "related-2"]
+    # The list the lookup could not filter is not cached by anybody.
+    assert _cache_control(response) == ["no-store"]
+    assert "unplayable_tracks read failed" in caplog.text
+    assert "ConnectError" in caplog.text
+    assert "secret-detail" not in caplog.text
+
+
+def test_related_caches_the_raw_songs(unplayable_db):
+    cache = _fake_cache()
+    _use_cache(cache)
+    unplayable_db.blocked = {"related-1"}
+    _use_provider(_fake_provider(related=_RELATED_SECTIONS))
+    _use_auth()
+
+    response = _get_related()
+
+    assert _related_ids(response) == ["related-2"]
+    cached = json.loads(cache.set.call_args.args[1])
+    assert [song["track_id"] for song in cached["songs"]] == ["related-1", "related-2"]
+
+
+def test_upnext_hides_a_blocked_track_after_the_first(unplayable_db):
+    unplayable_db.blocked = {"b"}
+    _setup({"play_events": [{"track_id": "a"}]})
+
+    response = _get_upnext()
+
+    assert response.status_code == 200
+    assert _ids(response) == ["head", "c"]
+    # One query, with the ids of the rest only: never the requested track.
+    assert unplayable_db.calls == [["a", "b", "c"]]
+    # A lookup that worked keeps the normal private max-age.
+    assert _cache_control(response) == ["private, max-age=21600"]
+
+
+def test_upnext_with_every_later_track_blocked_keeps_only_the_requested_one(
+    unplayable_db,
+):
+    unplayable_db.blocked = {"a", "b", "c"}
+    _setup({"play_events": []})
+
+    response = _get_upnext()
+
+    assert response.status_code == 200
+    assert _ids(response) == ["head"]
+
+
+def test_upnext_of_a_single_track_does_not_read_the_blocked_tracks(unplayable_db):
+    _setup({}, provider=_queue(_watch_track("head")))
+
+    response = _get_upnext()
+
+    assert response.status_code == 200
+    assert _ids(response) == ["head"]
+    assert _cache_control(response) == ["private, max-age=21600"]
+    assert unplayable_db.calls == []
+
+
+def test_upnext_unknown_track_reads_no_blocked_tracks(unplayable_db):
+    _setup(
+        {},
+        provider=_fake_provider(
+            watch_error=PROVIDER_ERRORS[0]("No content returned by the server."),
+            song={"playabilityStatus": {"status": "ERROR"}},
+        ),
+    )
+
+    response = _get_upnext()
+
+    assert response.status_code == 404
+    assert unplayable_db.calls == []
+
+
+def test_upnext_serves_the_queue_unfiltered_when_the_blocked_read_fails(
+    unplayable_db, caplog
+):
+    unplayable_db.blocked = {"b"}
+    unplayable_db.error = httpx.ReadTimeout("secret-detail")
+    _setup({"play_events": []})
+
+    response = _get_upnext()
+
+    assert response.status_code == 200
+    assert _ids(response) == ["head", "a", "b", "c"]
+    # The queue the lookup could not filter is not cached by anybody.
+    assert _cache_control(response) == ["no-store"]
+    assert "unplayable_tracks read failed" in caplog.text
+    assert "ReadTimeout" in caplog.text
+    assert "secret-detail" not in caplog.text
+
+
+def test_upnext_keeps_the_requested_track_even_when_blocked(unplayable_db):
+    unplayable_db.blocked = {"head"}
+    _setup({"play_events": []})
+
+    response = _get_upnext()
+
+    assert _ids(response) == ["head", "a", "b", "c"]
+
+
+def test_upnext_cache_keeps_the_blocked_track(unplayable_db):
+    cache = _fake_cache()
+    _use_cache(cache)
+    unplayable_db.blocked = {"b"}
+    _setup({"play_events": []})
+
+    response = _get_upnext()
+
+    assert _ids(response) == ["head", "a", "c"]
+    cached = json.loads(cache.set.call_args.args[1])
+    assert [t["track_id"] for t in cached["tracks"]] == ["head", "a", "b", "c"]

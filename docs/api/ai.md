@@ -55,12 +55,25 @@ Rules.
   every character that is not a letter or a digit as a space (a curly and a
   straight apostrophe are the same). If removing the suffixes leaves a side
   empty, that side is compared whole. Never by substring. The first audio
-  row that passes artist and title, in the provider's order, is the answer;
-  none is not found.
+  row that passes artist and title, in the provider's order, is the answer (unless it is
+  blocked, see below); none is not found.
 - `found` keeps the order of the request and has no repeated `track_id`: if
   two items resolve to the same song, the first one stays and the second
   counts nowhere. `not_found` counts every item that did not resolve,
-  repeated items included.
+  repeated items included, and every item that resolved to a song recorded
+  as unplayable and has no other candidate that serves (next rule).
+- A song recorded as unplayable (see
+  [Unplayable tracks](errors.md#unplayable-tracks)) is not returned. If the
+  first song that matches is blocked, the next one that matches in the same
+  search is used (the same three conditions, no extra search); the item counts
+  in `not_found` only when none of its candidates can be served, also when two
+  items end on the same blocked song. Every song that matches is kept, with no cap.
+  The answer cached by item keeps those candidates raw, so a
+  block or an unblock shows without waiting for the cache. The blocked
+  tracks of every candidate are read per request, in queries of at most 400 ids
+  (one query unless the request has more than 400 distinct candidates); if any fails,
+  `found` holds the first candidate of each item, with the same status. `found`
+  can be empty (200).
 - Nothing found is a 200 with `found: []`, never a 404.
 - A search that fails (a provider error or a timeout) counts as not found
   and is logged with counters and the class names of the causes only (never

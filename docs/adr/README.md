@@ -552,3 +552,11 @@ record described.
   for resolve, a count of rows for feedback), the batch cache, AI playlists
   with an immutable `source` and cover and the compensation when one is created
   with tracks, and why the feedback keeps the prompt during the beta.
+- `031-unplayable-tracks-are-global-and-hidden-after-the-cache.md` —
+  why only a `login_required` report on `resolve` blocks a track, for every
+  user, why the record is one atomic SQL call written after the `error_logs`
+  row, why the four lists hide it after the shared cache and never before,
+  the head of up next that stays, AI resolve trying the next candidate of the
+  search, the bounded exception that a failed lookup logs and serves the list
+  unfiltered with `no-store`, why the lookup has its own dependency and one
+  lookup in batches of 400 ids, and the lists that are not filtered.

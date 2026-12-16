@@ -24,6 +24,13 @@
 # - Responses never repeat client values; the log escapes track_id and
 #   never holds the message
 # - Cache-Control: no-store on every response
+# - unplayable_reason (ADR 031): stored in playability_status; only stage
+#   resolve with login_required also calls record_unplayable_track, after the
+#   insert, with the track and the reason; any other combination, a report
+#   without the field, a deduplicated one and one over the cap never call it;
+#   an explicit null is the same as omitting it; another value is 422 without
+#   touching the database; a failing or timing-out record is 502/504 after the
+#   insert and a count that is not a positive int is 502, never leaking
 #
 # What is covered:
 # - Happy path, dedup (the expected 200-without-write case), cap, invalid
@@ -78,9 +85,10 @@ def _use_auth(user_id=_USER_ID):
     app.dependency_overrides[get_current_user_id] = lambda: user_id
 
 
-def _use_db(dedup_data=None, count=0, insert_data=None):
-    """One MagicMock, one chain per query (dedup, cap, insert)."""
+def _use_db(dedup_data=None, count=0, insert_data=None, rpc_data=1):
+    """One MagicMock, one chain per query (dedup, cap, insert) and the rpc."""
     db = MagicMock()
+    db.rpc.return_value.execute.return_value = MagicMock(data=rpc_data)
     table = db.table.return_value
     dedup = table.select.return_value.eq.return_value.eq.return_value.eq.return_value
     dedup.gte.return_value.limit.return_value.execute.return_value = MagicMock(
@@ -504,3 +512,145 @@ def test_post_playback_error_sends_no_store(path):
 
     assert response.status_code == path
     assert response.headers.get_list("cache-control") == ["no-store"]
+
+
+# --- unplayable_reason (ADR 031) --------------------------------------------
+
+_BLOCKING = {**_BODY, "stage": "resolve", "unplayable_reason": "login_required"}
+
+
+def _call_names(db):
+    return [c[0] for c in db.mock_calls if c[0] in ("table().insert", "rpc")]
+
+
+def test_resolve_login_required_inserts_the_reason_and_records_the_track():
+    _use_auth()
+    db = _use_db()
+
+    response = _post(_BLOCKING)
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "data": None}
+    inserted = db.table.return_value.insert.call_args.args[0]
+    assert inserted["playability_status"] == "login_required"
+    assert "unplayable_reason" not in inserted
+    db.rpc.assert_called_once_with(
+        "record_unplayable_track",
+        {"p_track_id": "abc123", "p_reason": "login_required"},
+    )
+    assert _call_names(db) == ["table().insert", "rpc"]
+
+
+def test_deduplicated_login_required_report_does_not_record_the_track():
+    _use_auth()
+    db = _use_db(dedup_data=[{"id": "existing"}])
+
+    response = _post(_BLOCKING)
+
+    assert response.status_code == 200
+    db.table.return_value.insert.assert_not_called()
+    db.rpc.assert_not_called()
+
+
+def test_capped_login_required_report_is_429_without_recording():
+    _use_auth()
+    db = _use_db(count=20)
+
+    response = _post(_BLOCKING)
+
+    assert response.status_code == 429
+    assert response.json() == {"ok": False, "reason": "rate_limited"}
+    db.rpc.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("stage", "reason"),
+    [
+        ("playback", "login_required"),
+        ("resolve", "not_playable"),
+        ("resolve", "no_format"),
+    ],
+)
+def test_other_reasons_and_stages_store_the_reason_without_recording(stage, reason):
+    _use_auth()
+    db = _use_db()
+
+    response = _post({**_BODY, "stage": stage, "unplayable_reason": reason})
+
+    assert response.status_code == 200
+    inserted = db.table.return_value.insert.call_args.args[0]
+    assert inserted["playability_status"] == reason
+    db.rpc.assert_not_called()
+
+
+def test_report_without_unplayable_reason_never_records_the_track():
+    _use_auth()
+    db = _use_db()
+
+    response = _post({**_BODY, "stage": "resolve"})
+
+    assert response.status_code == 200
+    inserted = db.table.return_value.insert.call_args.args[0]
+    assert "playability_status" not in inserted
+    db.rpc.assert_not_called()
+
+
+def test_explicit_null_unplayable_reason_is_the_same_as_omitting_it():
+    _use_auth()
+    db = _use_db()
+
+    response = _post({**_BODY, "unplayable_reason": None})
+
+    assert response.status_code == 200
+    inserted = db.table.return_value.insert.call_args.args[0]
+    assert set(inserted) == {*_BODY, "user_id", "created_at"}
+    db.rpc.assert_not_called()
+
+
+@pytest.mark.parametrize("value", ["LOGIN_REQUIRED", " login_required", "other", 1])
+def test_unknown_unplayable_reason_is_422_without_touching_the_database(value):
+    _use_auth()
+    db = _use_db()
+
+    response = _post({**_BODY, "unplayable_reason": value})
+
+    assert response.status_code == 422
+    assert response.json() == {"ok": False, "reason": "invalid_request"}
+    db.table.assert_not_called()
+    db.rpc.assert_not_called()
+
+
+def test_failing_record_is_502_without_leaking_and_after_the_insert():
+    _use_auth()
+    db = _use_db()
+    db.rpc.return_value.execute.side_effect = APIError({"message": _SECRET})
+
+    response = _post(_BLOCKING)
+
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "reason": "upstream_error"}
+    assert _SECRET not in response.text
+    db.table.return_value.insert.assert_called_once()
+
+
+def test_record_timeout_is_504():
+    _use_auth()
+    db = _use_db()
+    db.rpc.return_value.execute.side_effect = httpx.ReadTimeout(_SECRET)
+
+    response = _post(_BLOCKING)
+
+    assert response.status_code == 504
+    assert response.json() == {"ok": False, "reason": "upstream_timeout"}
+    assert _SECRET not in response.text
+
+
+@pytest.mark.parametrize("data", [None, [], True, 0])
+def test_record_returning_no_count_is_502(data):
+    _use_auth()
+    _use_db(rpc_data=data)
+
+    response = _post(_BLOCKING)
+
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "reason": "upstream_error"}

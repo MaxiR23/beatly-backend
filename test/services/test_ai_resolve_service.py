@@ -31,6 +31,7 @@ from core.exceptions import UpstreamError, UpstreamTimeout
 from core.search_provider import PROVIDER_ERRORS
 from models.ai import ResolveTrackItem, ResolveTracksRequest
 from services.ai_resolve_service import _item_key, resolve_tracks
+from test.conftest import FakeUnplayableDb
 
 _ServerError = PROVIDER_ERRORS[0]
 
@@ -60,7 +61,11 @@ def _row(video_id, artist, title="T"):
 
 def _resolve(provider, items):
     return resolve_tracks(
-        provider, _cache(), "user", ResolveTracksRequest(tracks=items)
+        provider,
+        _cache(),
+        FakeUnplayableDb(),
+        "user",
+        ResolveTracksRequest(tracks=items),
     )
 
 

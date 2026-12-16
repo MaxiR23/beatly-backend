@@ -1,5 +1,6 @@
 # INFO: Three Supabase clients: get_db, service-role, for catalog/public
-# domains; get_ingest_db, service-role with a longer read timeout, for the
+# domains (get_unplayable_db is an alias of it for the blocked-tracks
+# lookup); get_ingest_db, service-role with a longer read timeout, for the
 # ingest write; get_user_client, anon key + the caller's JWT, cached per
 # token, for the six user-data domains.
 
@@ -25,6 +26,13 @@ def get_supabase() -> Client:
 
 
 def get_db() -> Client:
+    return get_supabase()
+
+
+def get_unplayable_db() -> Client:
+    # Service-role: unplayable_tracks is only readable by service_role (056).
+    # A function of its own so tests can replace it without touching get_db,
+    # like get_image_color_db. Not a new client: it is get_supabase().
     return get_supabase()
 
 

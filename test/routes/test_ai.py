@@ -37,6 +37,14 @@
 # - 502/504 on a failing count, lookup or insert, an insert with no row and
 #   a missing count; responses and logs never hold the prompt or the comment
 # - There is no read endpoint (GET /ai/feedback is a 405); no-store
+# - A track recorded as unplayable (ADR 031) counts in not_found, not in
+#   found, also for two items resolving to it; when the first candidate of
+#   the search is blocked the next one that matches is used (also from the
+#   cache) and the item counts in not_found only when none serves; the
+#   cache keeps every matching candidate in order, and an entry in
+#   the old shape is a miss; one query per request, none when nothing
+#   resolved or the searches all failed; a failed read serves the first
+#   candidate of each item
 #
 # What is covered:
 # - Happy path, expected empty, partial and total upstream failure, invalid
@@ -57,6 +65,7 @@
 # SEE: routes/ai.py, services/ai_resolve_service.py,
 #      services/ai_feedback_service.py, models/ai.py
 
+import json
 import logging
 import threading
 import time
@@ -78,6 +87,7 @@ from core.config import settings
 from core.database import get_db
 from core.provider_session import ProviderSession
 from core.search_provider import PROVIDER_ERRORS, get_search_provider
+from services.search_service import song_rows
 from test.fake_provider_http import FakeAdapter, FakeClock, body_response
 
 client = TestClient(app, raise_server_exceptions=False)
@@ -549,7 +559,7 @@ def test_resolve_tracks_mixed_total_failure_is_upstream_error():
 def test_resolve_tracks_cached_answer_prevents_a_total_failure():
     provider = _use_provider({"B Two": _ServerError("boom")})
     cached_key = _key("A", "One")
-    cache = _use_cache(cached={cached_key: b'{"track": null}'})
+    cache = _use_cache(cached={cached_key: b'{"tracks": []}'})
 
     response = _post([_item("A", "One"), _item("B", "Two")])
 
@@ -699,7 +709,7 @@ def test_resolve_tracks_cached_item_does_not_call_the_provider():
     from services.search_service import song_rows
 
     ((_, mapped),) = song_rows([song])
-    payload = ('{"track": ' + mapped.model_dump_json() + "}").encode()
+    payload = ('{"tracks": [' + mapped.model_dump_json() + "]}").encode()
     cache = _use_cache(cached={_key("A", "One"): payload})
 
     response = _post([_item("A", "One")])
@@ -718,7 +728,7 @@ def test_resolve_tracks_miss_writes_every_answer_with_the_ttl():
 
     written = _written(cache)
     assert set(written) == {_key("A", "One"), _key("B", "Two")}
-    assert '"track":null' in written[_key("B", "Two")]
+    assert written[_key("B", "Two")] == '{"tracks":[]}'
     assert all(call.kwargs == {"ex": 3600} for call in cache.writer.set.call_args_list)
     cache.writer.execute.assert_called_once()
 
@@ -828,6 +838,254 @@ def test_resolve_tracks_carries_the_stored_color(color_checks):
     _use_cache()
 
     color_checks.carries(lambda: _post([_item("A", "One")]))
+
+
+# --- POST /ai/resolve-tracks: unplayable tracks (ADR 031) --------------------
+
+
+def test_resolve_counts_a_blocked_track_as_not_found(unplayable_db):
+    unplayable_db.blocked = {"v1"}
+    _use_provider(
+        {
+            "A One": [_row("v1", "One", "A")],
+            "B Two": [_row("v2", "Two", "B")],
+        }
+    )
+    _use_cache()
+
+    response = _post([_item("A", "One"), _item("B", "Two")])
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert [s["track_id"] for s in data["found"]] == ["v2"]
+    assert data["not_found"] == 1
+    # One query for the request, with the distinct ids of every matching candidate.
+    assert unplayable_db.calls == [["v1", "v2"]]
+
+
+def test_resolve_uses_the_next_candidate_when_the_first_is_blocked(unplayable_db):
+    unplayable_db.blocked = {"v1"}
+    provider = _use_provider(
+        {"A One": [_row("v1", "One", "A"), _row("v9", "One", "A")]},
+    )
+    _use_cache()
+
+    response = _post([_item("A", "One")])
+
+    data = response.json()["data"]
+    assert [s["track_id"] for s in data["found"]] == ["v9"]
+    assert data["not_found"] == 0
+    # The same search: no extra call to the provider, one blocked query.
+    provider.search.assert_called_once()
+    assert unplayable_db.calls == [["v1", "v9"]]
+
+
+def test_resolve_skips_a_candidate_that_does_not_match_before_the_next(
+    unplayable_db,
+):
+    unplayable_db.blocked = {"v1"}
+    _use_provider(
+        {
+            "A One": [
+                _row("v1", "One", "A"),
+                _row("v5", "One", "Other"),
+                _row("v6", "One", "A", video_type="MUSIC_VIDEO_TYPE_OMV"),
+                _row("v9", "One", "A"),
+            ]
+        },
+    )
+    _use_cache()
+
+    response = _post([_item("A", "One")])
+
+    data = response.json()["data"]
+    assert [s["track_id"] for s in data["found"]] == ["v9"]
+    # Only the candidates that match are asked about.
+    assert unplayable_db.calls == [["v1", "v9"]]
+
+
+def test_resolve_with_every_candidate_of_an_item_blocked_counts_it_once(
+    unplayable_db,
+):
+    unplayable_db.blocked = {"v1", "v9"}
+    _use_provider(
+        {
+            "A One": [_row("v1", "One", "A"), _row("v9", "One", "A")],
+            "B Two": [_row("v2", "Two", "B")],
+        },
+    )
+    _use_cache()
+
+    response = _post([_item("A", "One"), _item("B", "Two")])
+
+    data = response.json()["data"]
+    assert [s["track_id"] for s in data["found"]] == ["v2"]
+    assert data["not_found"] == 1
+    assert unplayable_db.calls == [["v1", "v2", "v9"]]
+
+
+def test_resolve_uses_the_next_candidate_of_a_cached_answer(unplayable_db):
+    unplayable_db.blocked = {"v1"}
+    ((_, first), (_, second)) = song_rows(
+        [_row("v1", "One", "A"), _row("v9", "One", "A")]
+    )
+    payload = (
+        '{"tracks": [' + first.model_dump_json() + "," + second.model_dump_json() + "]}"
+    ).encode()
+    provider = _use_provider()
+    _use_cache(cached={_key("A", "One"): payload})
+
+    response = _post([_item("A", "One")])
+
+    data = response.json()["data"]
+    assert [s["track_id"] for s in data["found"]] == ["v9"]
+    assert data["not_found"] == 0
+    provider.search.assert_not_called()
+    assert unplayable_db.calls == [["v1", "v9"]]
+
+
+def test_resolve_caches_every_matching_candidate_in_order(unplayable_db):
+    _use_provider(
+        {"A One": [_row(f"v{i}", "One", "A") for i in range(1, 6)]},
+    )
+    cache = _use_cache()
+
+    response = _post([_item("A", "One")])
+
+    assert [s["track_id"] for s in response.json()["data"]["found"]] == ["v1"]
+    stored = json.loads(_written(cache)[_key("A", "One")])
+    assert [t["track_id"] for t in stored["tracks"]] == [f"v{i}" for i in range(1, 6)]
+    assert unplayable_db.calls == [[f"v{i}" for i in range(1, 6)]]
+
+
+def test_resolve_uses_the_fourth_candidate_when_the_first_three_are_blocked(
+    unplayable_db,
+):
+    unplayable_db.blocked = {"v1", "v2", "v3"}
+    _use_provider(
+        {"A One": [_row(f"v{i}", "One", "A") for i in range(1, 6)]},
+    )
+    _use_cache()
+
+    response = _post([_item("A", "One")])
+
+    data = response.json()["data"]
+    assert [s["track_id"] for s in data["found"]] == ["v4"]
+    assert data["not_found"] == 0
+
+
+@pytest.mark.parametrize("old", [b'{"track": null}', b'{"track": {"track_id": "v1"}}'])
+def test_resolve_an_entry_in_the_old_shape_is_a_miss_not_an_answer(old, caplog):
+    provider = _use_provider({"A One": [_row("v1", "One", "A")]})
+    cache = _use_cache(cached={_key("A", "One"): old})
+
+    with caplog.at_level(logging.WARNING):
+        response = _post([_item("A", "One")])
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert [s["track_id"] for s in data["found"]] == ["v1"]
+    assert data["not_found"] == 0
+    provider.search.assert_called_once()
+    # Searched again and rewritten in the new shape.
+    assert (
+        json.loads(_written(cache)[_key("A", "One")])["tracks"][0]["track_id"] == "v1"
+    )
+    assert "ValidationError" in caplog.text
+
+
+def test_resolve_with_every_match_blocked_is_200_with_found_empty(unplayable_db):
+    unplayable_db.blocked = {"v1", "v2"}
+    _use_provider(
+        {
+            "A One": [_row("v1", "One", "A")],
+            "B Two": [_row("v2", "Two", "B")],
+        }
+    )
+    _use_cache()
+
+    response = _post([_item("A", "One"), _item("B", "Two")])
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "data": {"found": [], "not_found": 2}}
+
+
+def test_resolve_with_nothing_found_does_not_read_the_blocked_tracks(unplayable_db):
+    _use_provider()
+    _use_cache()
+
+    response = _post([_item("A", "One")])
+
+    assert response.status_code == 200
+    assert unplayable_db.calls == []
+
+
+def test_resolve_total_failure_does_not_read_the_blocked_tracks(unplayable_db):
+    _use_provider({"A One": _ServerError("x")})
+    _use_cache()
+
+    response = _post([_item("A", "One")])
+
+    assert response.status_code == 502
+    assert unplayable_db.calls == []
+
+
+def test_resolve_serves_found_unfiltered_when_the_blocked_read_fails(
+    unplayable_db, caplog
+):
+    unplayable_db.blocked = {"v1"}
+    unplayable_db.error = httpx.ConnectError("secret-detail")
+    _use_provider({"A One": [_row("v1", "One", "A")]})
+    _use_cache()
+
+    with caplog.at_level(logging.WARNING):
+        response = _post([_item("A", "One")])
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert [s["track_id"] for s in data["found"]] == ["v1"]
+    assert data["not_found"] == 0
+    assert "unplayable_tracks read failed" in caplog.text
+    assert "ConnectError" in caplog.text
+    assert "secret-detail" not in caplog.text
+
+
+def test_resolve_two_items_on_one_blocked_track_count_twice(unplayable_db):
+    unplayable_db.blocked = {"v1"}
+    _use_provider(
+        {
+            "A One": [_row("v1", "One", "A")],
+            "B Two": [_row("v1", "Two", "B")],
+        }
+    )
+    _use_cache()
+
+    response = _post([_item("A", "One"), _item("B", "Two")])
+
+    assert response.json()["data"] == {"found": [], "not_found": 2}
+    assert unplayable_db.calls == [["v1"]]
+
+
+def test_resolve_caches_the_blocked_track_raw(unplayable_db):
+    unplayable_db.blocked = {"v1"}
+    _use_provider({"A One": [_row("v1", "One", "A")]})
+    cache = _use_cache()
+
+    first = _post([_item("A", "One")])
+
+    assert first.json()["data"] == {"found": [], "not_found": 1}
+    written = _written(cache)
+    assert '"track_id":"v1"' in written[_key("A", "One")]
+    assert '"tracks":[' in written[_key("A", "One")]
+
+    # Served from the cache, the track is still hidden.
+    provider = _use_provider()
+    cache = _use_cache(cached={_key("A", "One"): written[_key("A", "One")].encode()})
+
+    second = _post([_item("A", "One")])
+
+    assert second.json()["data"] == {"found": [], "not_found": 1}
+    provider.search.assert_not_called()
 
 
 # --- POST /ai/feedback -------------------------------------------------------
@@ -1207,3 +1465,20 @@ def test_feedback_sends_no_store():
     response = _feedback_post()
 
     assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_resolve_with_the_blocked_read_failing_uses_the_first_candidate(
+    unplayable_db,
+):
+    unplayable_db.blocked = {"v1"}
+    unplayable_db.error = httpx.ConnectError("x")
+    _use_provider(
+        {"A One": [_row("v1", "One", "A"), _row("v9", "One", "A")]},
+    )
+    _use_cache()
+
+    response = _post([_item("A", "One")])
+
+    data = response.json()["data"]
+    assert [s["track_id"] for s in data["found"]] == ["v1"]
+    assert data["not_found"] == 0

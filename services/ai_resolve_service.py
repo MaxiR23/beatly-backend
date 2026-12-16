@@ -6,6 +6,8 @@ import logging
 from collections import Counter
 from dataclasses import dataclass
 
+from supabase import Client
+
 from core.cache import (
     CacheClient,
     cache_get_many,
@@ -21,13 +23,14 @@ from core.search_provider import SearchProvider, provider_search
 from core.text import artist_matches, normalize_for_match, title_matches
 from core.upstream import translate_upstream_errors
 from models.ai import (
-    ResolvedTrack,
+    ResolvedCandidates,
     ResolveTrackItem,
     ResolveTracksRequest,
     ResolveTracksResult,
 )
 from models.search import SearchSong
 from services.search_service import song_rows
+from services.unplayable_track_service import blocked_track_ids
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +57,7 @@ class _Failed:
 def resolve_tracks(
     provider: SearchProvider,
     cache: CacheClient,
+    unplayable_db: Client,
     user_id: str,
     payload: ResolveTracksRequest,
 ) -> ResolveTracksResult:
@@ -75,9 +79,9 @@ def resolve_tracks(
         first_by_key.setdefault(key, item)
     keys = list(first_by_key)
 
-    answers: dict[str, ResolvedTrack | _Failed] = {}
+    answers: dict[str, ResolvedCandidates | _Failed] = {}
     for key, cached in zip(
-        keys, cache_get_many(cache, keys, ResolvedTrack), strict=True
+        keys, cache_get_many(cache, keys, ResolvedCandidates), strict=True
     ):
         if cached is not None:
             answers[key] = cached
@@ -88,7 +92,7 @@ def resolve_tracks(
         misses,
         max_workers=settings.ai_resolve_concurrency,
     )
-    fresh: dict[str, ResolvedTrack] = {}
+    fresh: dict[str, ResolvedCandidates] = {}
     failures: list[_Failed] = []
     for key, outcome in zip(misses, searched, strict=True):
         answers[key] = outcome
@@ -121,12 +125,31 @@ def resolve_tracks(
     # Failures are never cached; the legitimate "not found" is.
     cache_set_many(cache, fresh, ttl=_RESOLVE_TTL_SECONDS)
 
+    # The cache keeps the raw answers; a blocked track (ADR 031) is skipped
+    # and the next candidate of the same search is used, so an item is not
+    # found only when none of its candidates serves. One lookup for the
+    # request, over every candidate (one query up to 400 ids). A failed lookup blocks nothing: the first
+    # candidate of each item, as before the blocked list existed.
+    blocked = blocked_track_ids(
+        unplayable_db,
+        (
+            track.track_id
+            for answer in answers.values()
+            if isinstance(answer, ResolvedCandidates)
+            for track in answer.tracks
+        ),
+    )
+
     found: list[SearchSong] = []
     seen: set[str] = set()
     not_found = 0
     for key in item_keys:
         answer = answers[key]
-        track = answer.track if isinstance(answer, ResolvedTrack) else None
+        track = (
+            next((t for t in answer.tracks if t.track_id not in blocked), None)
+            if isinstance(answer, ResolvedCandidates)
+            else None
+        )
         if track is None:
             not_found += 1
         elif track.track_id not in seen:
@@ -146,7 +169,7 @@ def _item_key(item: ResolveTrackItem) -> str:
 
 def _search_one(
     provider: SearchProvider, item: ResolveTrackItem
-) -> ResolvedTrack | _Failed:
+) -> ResolvedCandidates | _Failed:
     try:
         with (
             provider_call_deadline(settings.ai_resolve_search_timeout),
@@ -164,19 +187,20 @@ def _search_one(
             timed_out=isinstance(exc, UpstreamTimeout),
             cause=exc.__cause__ or exc,
         )
-    return ResolvedTrack(track=_first_match(candidates, item.artist, item.title))
+    # Every candidate that matches, in order, so a blocked one can give way to
+    # the next (ADR 031). The blocked lookup batches its ids.
+    return ResolvedCandidates(tracks=_matches(candidates, item.artist, item.title))
 
 
-def _first_match(
+def _matches(
     candidates: list[tuple[dict, SearchSong]], artist: str, title: str
-) -> SearchSong | None:
-    # Audio of a song, by that artist AND with that title: the first row that
-    # meets the three.
-    for row, song in candidates:
-        if (
-            row.get("videoType") == _ATV
-            and artist_matches(artist, [ref.name for ref in song.artists])
-            and title_matches(title, song.title)
-        ):
-            return song
-    return None
+) -> list[SearchSong]:
+    # Audio of a song, by that artist AND with that title: the rows that meet
+    # the three, in the provider's order.
+    return [
+        song
+        for row, song in candidates
+        if row.get("videoType") == _ATV
+        and artist_matches(artist, [ref.name for ref in song.artists])
+        and title_matches(title, song.title)
+    ]
