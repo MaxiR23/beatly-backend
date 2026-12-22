@@ -18,6 +18,8 @@
 #   the next one
 # - A stored row without the algorithm version prefix is served as null with
 #   the short max-age and computed again (ADR 023)
+# - The claims and writes use the HTTP/1.1 jobs client, not the shared one
+#   (ADR 032)
 #
 # What is covered:
 # - core/image_color_dependency.py, on a small app of its own
@@ -35,11 +37,13 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import BaseModel, computed_field
 
+from core import image_color_dependency
 from core.cache_control import set_max_age
 from core.config import settings
 from core.image_color_dependency import (
     ImageColors,
     get_image_color_db,
+    get_image_color_jobs_db,
     image_colors,
     with_image_colors,
 )
@@ -69,6 +73,7 @@ def _red_png() -> bytes:
 def _app(db, order=None):
     app = FastAPI()
     app.dependency_overrides[get_image_color_db] = lambda: db
+    app.dependency_overrides[get_image_color_jobs_db] = lambda: db
 
     @app.get("/with", response_model=ApiSuccess[_Cover])
     def with_colors(colors: ImageColors = Depends(image_colors)):  # noqa: B008
@@ -237,3 +242,14 @@ def test_an_unversioned_row_is_served_as_null_and_computed_again(
     assert first.headers["cache-control"] == "max-age=5"
     assert second.json()["data"]["image"]["color"] == "#ee0000"
     assert stub.calls == [f"{_HOST}=w192-h192-p"]
+
+
+def test_the_color_jobs_use_their_own_client(monkeypatch):
+    shared, jobs = object(), object()
+    monkeypatch.setattr(image_color_dependency, "get_supabase", lambda: shared)
+    monkeypatch.setattr(
+        image_color_dependency, "get_image_color_jobs_client", lambda: jobs
+    )
+
+    assert get_image_color_db() is shared
+    assert get_image_color_jobs_db() is jobs

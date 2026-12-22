@@ -93,7 +93,7 @@ class Settings(BaseSettings):
     image_color_retry_after: int = Field(default=86_400, gt=0)
     image_color_abandoned_after: int = Field(default=30, gt=0)
     image_color_max_per_request: int = Field(default=10, ge=1)
-    image_color_max_parallel_fetches: int = Field(default=4, ge=1)
+    image_color_max_parallel_fetches: int = Field(default=8, ge=1)
     image_color_pending_max_age: int = Field(default=5, ge=0)
     image_color_background: str = Field(default="#0e0e0e", pattern=r"^#[0-9a-f]{6}$")
     image_color_min_background_contrast: float = Field(default=1.5, ge=1, le=21)

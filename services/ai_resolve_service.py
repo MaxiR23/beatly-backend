@@ -1,5 +1,6 @@
 # INFO: Resolves songs an AI named (artist and title) to songs of the external provider.
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -16,6 +17,7 @@ from core.cache import (
 )
 from core.config import settings
 from core.exceptions import UpstreamError, UpstreamTimeout
+from core.image_color_scope import detach_image_color_scope
 from core.parallel import run_parallel
 from core.provider_session import provider_call_deadline
 from core.rate_limit import enforce_fixed_window
@@ -29,6 +31,7 @@ from models.ai import (
     ResolveTracksResult,
 )
 from models.search import SearchSong
+from services.image_color_service import start_image_color
 from services.search_service import song_rows
 from services.unplayable_track_service import blocked_track_ids
 
@@ -58,6 +61,7 @@ def resolve_tracks(
     provider: SearchProvider,
     cache: CacheClient,
     unplayable_db: Client,
+    image_color_db: Client,
     user_id: str,
     payload: ResolveTracksRequest,
 ) -> ResolveTracksResult:
@@ -88,7 +92,7 @@ def resolve_tracks(
 
     misses = [key for key in keys if key not in answers]
     searched = run_parallel(
-        lambda key: _search_one(provider, first_by_key[key]),
+        lambda key: _search_one(provider, image_color_db, first_by_key[key]),
         misses,
         max_workers=settings.ai_resolve_concurrency,
     )
@@ -123,7 +127,9 @@ def resolve_tracks(
             raise UpstreamError() from first_error.cause
 
     # Failures are never cached; the legitimate "not found" is.
-    cache_set_many(cache, fresh, ttl=_RESOLVE_TTL_SECONDS)
+    # In a copy of the context: dumping the candidates to JSON would note the
+    # image of every one of them as part of the response (ADR 032).
+    contextvars.copy_context().run(_cache_answers, cache, fresh)
 
     # The cache keeps the raw answers; a blocked track (ADR 031) is skipped
     # and the next candidate of the same search is used, so an item is not
@@ -158,6 +164,12 @@ def resolve_tracks(
     return ResolveTracksResult(found=found, not_found=not_found)
 
 
+def _cache_answers(cache: CacheClient, fresh: dict[str, ResolvedCandidates]) -> None:
+    # Only the copied context loses the color scope, the request keeps its own.
+    detach_image_color_scope()
+    cache_set_many(cache, fresh, ttl=_RESOLVE_TTL_SECONDS)
+
+
 def _item_key(item: ResolveTrackItem) -> str:
     # A hash of the JSON pair, not hashed_key(): that one cuts the text at
     # 200 characters, and artist + title can reach 400, so two items could
@@ -168,7 +180,7 @@ def _item_key(item: ResolveTrackItem) -> str:
 
 
 def _search_one(
-    provider: SearchProvider, item: ResolveTrackItem
+    provider: SearchProvider, image_color_db: Client, item: ResolveTrackItem
 ) -> ResolvedCandidates | _Failed:
     try:
         with (
@@ -189,7 +201,12 @@ def _search_one(
         )
     # Every candidate that matches, in order, so a blocked one can give way to
     # the next (ADR 031). The blocked lookup batches its ids.
-    return ResolvedCandidates(tracks=_matches(candidates, item.artist, item.title))
+    tracks = _matches(candidates, item.artist, item.title)
+    # The color of the first match starts now, while the other searches run,
+    # and nothing waits for it (ADR 032).
+    if tracks and (image := tracks[0].image) is not None:
+        start_image_color(image_color_db, image.small)
+    return ResolvedCandidates(tracks=tracks)
 
 
 def _matches(

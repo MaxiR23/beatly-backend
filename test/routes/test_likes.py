@@ -70,6 +70,8 @@
 #   upsert still stores the URL as the client sent it
 # - Its Cache-Control is shortened to image_color_pending_max_age only while a
 #   color is pending or the color read failed (ColorChecks.shortens_cache_control)
+# - GET /likes reads the colors through one client and claims and writes them
+#   through another
 #
 # What is covered:
 # - Happy path, expected empty page, pagination continuation and end of
@@ -95,6 +97,7 @@ from postgrest.exceptions import APIError
 from app import app
 from core.auth import get_current_user_id, get_user_db
 from core.database import get_db
+from core.image_color_dependency import get_image_color_jobs_db
 from core.pagination import (
     SortKey,
     ValueType,
@@ -102,6 +105,7 @@ from core.pagination import (
     encode_cursor,
     keyset_filter,
 )
+from test.conftest import FakeImageColorDb
 
 client = TestClient(app, raise_server_exceptions=False)
 
@@ -1398,6 +1402,28 @@ def _post_like(thumbnail_url=_URL_60):
 
 def test_get_likes_carries_the_stored_color(color_checks):
     color_checks.carries(_get_likes)
+
+
+def test_get_likes_reads_colors_on_one_client_and_claims_and_writes_on_another(
+    image_color_db, allow_image_downloads
+):
+    def fetch(url):
+        raise httpx.ConnectError("cdn down")
+
+    allow_image_downloads(fetch)
+    jobs = FakeImageColorDb()
+    jobs.claims_like_the_database = True
+    app.dependency_overrides[get_image_color_jobs_db] = lambda: jobs
+
+    try:
+        response = _get_likes()
+    finally:
+        app.dependency_overrides.pop(get_image_color_jobs_db)
+
+    assert response.status_code == 200
+    assert image_color_db.reads and not jobs.reads
+    assert jobs.claims and not image_color_db.claims
+    assert jobs.writes and not image_color_db.writes
 
 
 def test_get_likes_reads_no_colors_when_empty(color_checks):

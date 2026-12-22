@@ -1,6 +1,6 @@
 # test/integration/test_ai_integration.py
 #
-# Integration tests of POST /ai/feedback and of the ai_feedback table
+# Integration tests of the AI endpoints and of the ai_feedback table
 # (migration 055) against the local stack.
 #
 # Tested:
@@ -14,12 +14,16 @@
 #   let through: a playlist without vote, a session without mood, an unknown
 #   provider, text over its limit and a negative counter
 # - Deleting the playlist keeps the feedback with a null playlist_id
+# - POST /ai/resolve-tracks stores one color per song found, none for the
+#   other candidates, downloading each image once (the provider search and
+#   the image download are replaced)
 #
 # What is covered:
 # - The count, the playlist lookup and the insert of the route against the
 #   real schema, through the service-role client (ai_feedback has RLS and no
-#   policies), and the privileges and CHECKs of migration 055. The endpoint
-#   calls no external service.
+#   policies), and the privileges and CHECKs of migration 055. Of
+#   resolve-tracks, its color claims and writes; the blocked lookup is in
+#   test_tracks_integration.py.
 #
 # Run with: pytest -m integration test/integration/test_ai_integration.py -v
 #
@@ -27,16 +31,21 @@
 #      db/migrations/055_ai_feedback.sql
 
 from datetime import UTC, datetime
+from io import BytesIO
 from uuid import uuid4
 
 import pytest
+from PIL import Image
 from postgrest.exceptions import APIError
 from supabase import create_client
 
 from core.config import settings
 from core.database import get_user_client
+from services import ai_resolve_service, image_color_service
 
 pytestmark = pytest.mark.integration
+
+_CDN = "https://images.example/it-"
 
 
 def _body(**overrides):
@@ -248,3 +257,59 @@ def test_deleting_the_playlist_keeps_the_feedback_with_a_null_playlist_id(
     rows = _rows(admin, user)
     assert len(rows) == 1
     assert rows[0]["playlist_id"] is None
+
+
+def test_resolve_tracks_stores_the_color_of_every_song_found(
+    client, make_user, admin, monkeypatch
+):
+    suffix = uuid4().hex
+    downloads = []
+
+    def fetch(url):
+        downloads.append(url)
+        buffer = BytesIO()
+        Image.new("RGB", (8, 8), (255, 0, 0)).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    def search(provider, query, **kwargs):
+        artist, _, n = query.rpartition(" ")
+        return [
+            {
+                "videoId": f"{suffix}-{n}-{c}",
+                "title": n,
+                "videoType": "MUSIC_VIDEO_TYPE_ATV",
+                "artists": [{"id": "artist-1", "name": artist}],
+                "album": {"name": "Album", "id": "album-1"},
+                "duration_seconds": 200,
+                "thumbnails": [
+                    {"url": f"{_CDN}{suffix}-{n}-{c}=w60-h60-l90-rj"},
+                ],
+            }
+            for c in range(2)
+        ]
+
+    monkeypatch.setattr(settings, "image_color_allowed_hosts", ["images.example"])
+    monkeypatch.setattr(image_color_service, "_fetch_image", fetch)
+    monkeypatch.setattr(ai_resolve_service, "provider_search", search)
+    tracks = [{"artist": f"It {suffix}", "title": str(n)} for n in range(12)]
+
+    response = client.post(
+        "/ai/resolve-tracks", json={"tracks": tracks}, headers=make_user().headers
+    )
+    # The early jobs can outlive the request.
+    image_color_service._pool().shutdown(wait=True)
+    image_color_service._pool.cache_clear()
+
+    assert response.status_code == 200, response.text
+    assert len(response.json()["data"]["found"]) == 12
+    keys = [
+        image_color_service._stored_key(f"{_CDN}{suffix}-{n}-{c}")
+        for n in range(12)
+        for c in range(2)
+    ]
+    rows = admin.table("image_colors").select("*").in_("image_key", keys).execute().data
+    assert {row["image_key"] for row in rows} == set(keys[::2])
+    assert all(row["color"] == "#ee0000" for row in rows)
+    assert sorted(downloads) == sorted(
+        f"{_CDN}{suffix}-{n}-0=w192-h192-p-l90-rj" for n in range(12)
+    )

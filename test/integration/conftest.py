@@ -13,9 +13,10 @@
 # - Replaces the image download of services/image_color_service.py with a
 #   stub that always fails (httpx.ConnectError), so no integration test ever
 #   goes out to the CDN: every image with an allowed host is recorded as a
-#   failed attempt and its color is null, deterministically. Only
-#   test_image_colors_integration.py swaps the stub for one that returns an
-#   image. It is a patch of the module attribute, not a dependency override:
+#   failed attempt and its color is null, deterministically. The tests of
+#   image colors, AI and images swap the stub for one that returns an image;
+#   a test whose jobs can outlive the request (POST /ai/resolve-tracks) drains
+#   the pool before reading rows. It is a patch of the module attribute, not a dependency override:
 #   the client fixture still asserts app.dependency_overrides == {}
 #
 # What is covered:

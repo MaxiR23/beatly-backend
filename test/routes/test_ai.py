@@ -24,6 +24,15 @@
 #   open when Redis is down
 # - 422 for a missing, empty or oversized list and for invalid text; 401
 #   without a token; Cache-Control: no-store; stored image colors
+# - Image colors (ADR 032): the answer waits for no claim, download or write;
+#   a color stored during the searches is in the answer; after one request the
+#   color of every song of found is stored, past the cap of 10, each image
+#   downloaded once; the other candidates are never read, claimed or
+#   downloaded; cached items are computed after the answer; a blocked first
+#   match still colors the song returned; nothing found reads and claims
+#   nothing; a failing read, claim, download, write or a bug in a job keeps
+#   the status and the songs, also a pool that takes no job; the read goes
+#   through one client and the claims and writes through another
 # - POST /ai/feedback stores a row for the caller (user_id from the token,
 #   created_at from the clock of the windows) and answers 200 data null
 # - Own playlist_id is stored; a foreign or unknown one is 404
@@ -49,8 +58,8 @@
 # What is covered:
 # - Happy path, expected empty, partial and total upstream failure, invalid
 #   input, unauthenticated, rate limit, cache. resolve-tracks has no parent
-#   resource, so no parent not found, and no integration test: it reads and
-#   writes no table of its own (image colors have theirs).
+#   resource, so no parent not found. Its integration test (the colors against
+#   the real table) is in test/integration/test_ai_integration.py.
 # - feedback: happy path, parent not found (the playlist), cap, invalid
 #   input, unauthenticated, database failure and timeout. No expected-empty
 #   case (it is a write that returns nothing) and no external service: the
@@ -70,12 +79,14 @@ import logging
 import threading
 import time
 from datetime import datetime
+from io import BytesIO
 from unittest.mock import MagicMock, call
 
 import httpx
 import pytest
 import requests
 from fastapi.testclient import TestClient
+from PIL import Image
 from postgrest.exceptions import APIError
 from redis.exceptions import ConnectionError as RedisConnectionError
 
@@ -85,9 +96,12 @@ from core.auth import get_current_user_id
 from core.cache import get_redis
 from core.config import settings
 from core.database import get_db
+from core.image_color_dependency import get_image_color_jobs_db
 from core.provider_session import ProviderSession
 from core.search_provider import PROVIDER_ERRORS, get_search_provider
+from services import image_color_service
 from services.search_service import song_rows
+from test.conftest import FakeImageColorDb
 from test.fake_provider_http import FakeAdapter, FakeClock, body_response
 
 client = TestClient(app, raise_server_exceptions=False)
@@ -833,11 +847,329 @@ def test_resolve_tracks_success_sends_no_store():
 
 
 def test_resolve_tracks_carries_the_stored_color(color_checks):
-    thumbnails = [{"url": "https://lh3.googleusercontent.com/abc=w60-h60-l90-rj"}]
-    _use_provider({"A One": [_row("v1", "One", "A", thumbnails=thumbnails)]})
-    _use_cache()
+    # Served from the cache: a fresh search claims the color as it ends.
+    cache = _cached([_hosted_row("v1", "One", "A")])
+    _use_provider()
+    _use_cache(cached=cache)
 
     color_checks.carries(lambda: _post([_item("A", "One")]))
+
+
+# --- POST /ai/resolve-tracks: image colors (ADR 032) -------------------------
+
+_CDN = "https://images.example/"
+
+
+@pytest.fixture(autouse=True)
+def _neutral_image_host(monkeypatch):
+    monkeypatch.setattr(settings, "image_color_allowed_hosts", ["images.example"])
+
+
+def _hosted_row(video_id, title, artist):
+    return _row(
+        video_id,
+        title,
+        artist,
+        thumbnails=[{"url": f"{_CDN}{video_id}=w60-h60-l90-rj"}],
+    )
+
+
+def _cached(*answers):
+    # The cache entries of items already searched, each a list of rows.
+    entries = {}
+    for rows in answers:
+        songs = [song for _, song in song_rows(rows)]
+        payload = ",".join(song.model_dump_json() for song in songs)
+        key = _key(rows[0]["artists"][0]["name"], rows[0]["title"])
+        entries[key] = ('{"tracks": [' + payload + "]}").encode()
+    return entries
+
+
+def _songs(count, candidates=1):
+    # count items "A <n>", each answered by `candidates` songs v<n>-<c>.
+    items = [_item("A", f"Song {n}") for n in range(count)]
+    answers = {
+        f"A Song {n}": [
+            _hosted_row(f"v{n}-{c}", f"Song {n}", "A") for c in range(candidates)
+        ]
+        for n in range(count)
+    }
+    return items, answers
+
+
+def _stored(video_id):
+    return image_color_service._stored_key(f"{_CDN}{video_id}")
+
+
+def _download_url(video_id):
+    return f"{_CDN}{video_id}=w192-h192-p-l90-rj"
+
+
+def _red_png(url=None):
+    buffer = BytesIO()
+    Image.new("RGB", (8, 8), (255, 0, 0)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _drain_color_jobs():
+    # The early jobs can still be running when the request returns.
+    image_color_service._pool().shutdown(wait=True)
+    image_color_service._pool.cache_clear()
+
+
+def _post_watching_the_body(tracks, on_body_sent):
+    async def watched(scope, receive, send):
+        async def wrapped(message):
+            if message["type"] == "http.response.body" and not message.get(
+                "more_body", False
+            ):
+                on_body_sent()
+            await send(message)
+
+        await app(scope, receive, wrapped)
+
+    _use_auth_once()
+    return TestClient(watched).post(_URL, json={"tracks": tracks})
+
+
+def _colors(response):
+    return [song["image"]["color"] for song in response.json()["data"]["found"]]
+
+
+@pytest.mark.parametrize("count", [20, 50])
+def test_resolve_stores_the_color_of_every_song_after_one_request(
+    count, image_color_db, allow_image_downloads
+):
+    stub = allow_image_downloads(_red_png)
+    image_color_db.claims_like_the_database = True
+    items, answers = _songs(count)
+    _use_provider(answers)
+    _use_cache()
+
+    response = _post(items)
+    _drain_color_jobs()
+
+    assert response.status_code == 200
+    assert len(response.json()["data"]["found"]) == count
+    assert all(
+        image_color_db.stored[_stored(f"v{n}-0")]["color"] == "#ee0000"
+        for n in range(count)
+    )
+    assert sorted(stub.calls) == sorted(_download_url(f"v{n}-0") for n in range(count))
+
+
+@pytest.mark.parametrize("stage", ["claim", "download", "write"])
+def test_resolve_answers_while_a_color_step_hangs(
+    stage, image_color_db, allow_image_downloads, monkeypatch
+):
+    image_color_db.claims_like_the_database = True
+    release = threading.Event()
+    # False when a step had to give up waiting for the body to be sent.
+    released = []
+
+    def held(fn):
+        def run(*args, **kwargs):
+            released.append(release.wait(timeout=5))
+            return fn(*args, **kwargs)
+
+        return run
+
+    fetch = _red_png
+    if stage == "claim":
+        monkeypatch.setattr(image_color_db, "_claim", held(image_color_db._claim))
+    elif stage == "write":
+        monkeypatch.setattr(image_color_db, "table", held(image_color_db.table))
+    else:
+        fetch = held(_red_png)
+    allow_image_downloads(fetch)
+    items, answers = _songs(12)
+    _use_provider(answers)
+    _use_cache()
+
+    response = _post_watching_the_body(items, release.set)
+    _drain_color_jobs()
+
+    assert response.status_code == 200
+    assert _colors(response) == [None] * 12
+    assert released and all(released)
+    assert len(image_color_db.stored) == 12
+
+
+def test_resolve_carries_a_color_stored_during_the_searches(
+    image_color_db, allow_image_downloads
+):
+    allow_image_downloads(_red_png)
+    image_color_db.claims_like_the_database = True
+    items, answers = _songs(2)
+    written = []
+    provider = MagicMock()
+
+    def search(query, filter=None):
+        if query == "A Song 1":
+            written.append(image_color_db.written.wait(timeout=5))
+        return answers[query]
+
+    provider.search.side_effect = search
+    app.dependency_overrides[get_search_provider] = lambda: provider
+    _use_cache()
+
+    response = _post(items)
+
+    assert written == [True]
+    assert _colors(response)[0] == "#ee0000"
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+@pytest.mark.parametrize("candidates", [1, 3])
+def test_resolve_never_touches_the_other_candidates(
+    candidates, warm, image_color_db, allow_image_downloads
+):
+    stub = allow_image_downloads(_red_png)
+    image_color_db.claims_like_the_database = True
+    items, answers = _songs(4, candidates)
+    provider = _use_provider(answers)
+    _use_cache(cached=_cached(*answers.values()) if warm else None)
+
+    response = _post(items)
+    _drain_color_jobs()
+
+    assert response.status_code == 200
+    assert provider.search.call_count == (0 if warm else 4)
+    first = {_stored(f"v{n}-0") for n in range(4)}
+    assert {key for batch in image_color_db.reads for key in batch} == first
+    assert {key for batch in image_color_db.claims for key in batch} == first
+    assert sorted(stub.calls) == [_download_url(f"v{n}-0") for n in range(4)]
+
+
+def test_resolve_cached_items_are_all_computed_after_the_answer(
+    image_color_db, allow_image_downloads
+):
+    # More than image_color_max_per_request: this route has no cap.
+    stub = allow_image_downloads(_red_png)
+    image_color_db.claims_like_the_database = True
+    items, answers = _songs(12)
+    _use_provider()
+    _use_cache(cached=_cached(*answers.values()))
+    claims_when_sent = []
+
+    response = _post_watching_the_body(
+        items, lambda: claims_when_sent.append(list(image_color_db.claims))
+    )
+
+    assert claims_when_sent == [[]]
+    assert _colors(response) == [None] * 12
+    assert len(image_color_db.claims) == 1
+    assert len(stub.calls) == 12
+    assert all(row["color"] == "#ee0000" for row in image_color_db.stored.values())
+
+
+def test_resolve_a_blocked_first_match_still_colors_the_song_returned(
+    image_color_db, unplayable_db, allow_image_downloads
+):
+    unplayable_db.blocked = {"v0-0"}
+    stub = allow_image_downloads(_red_png)
+    image_color_db.claims_like_the_database = True
+    items, answers = _songs(1, candidates=2)
+    _use_provider(answers)
+    _use_cache()
+
+    response = _post(items)
+    _drain_color_jobs()
+
+    assert [s["track_id"] for s in response.json()["data"]["found"]] == ["v0-1"]
+    assert image_color_db.stored[_stored("v0-1")]["color"] == "#ee0000"
+    # The blocked one was asked for before the block was known: accepted cost.
+    assert sorted(stub.calls) == [_download_url("v0-0"), _download_url("v0-1")]
+
+
+def test_resolve_reads_colors_on_one_client_and_claims_and_writes_on_another(
+    image_color_db, allow_image_downloads
+):
+    allow_image_downloads(_red_png)
+    jobs = FakeImageColorDb()
+    jobs.claims_like_the_database = True
+    app.dependency_overrides[get_image_color_jobs_db] = lambda: jobs
+    items, answers = _songs(2)
+    _use_provider(answers)
+    _use_cache()
+
+    response = _post(items)
+    _drain_color_jobs()
+
+    assert response.status_code == 200
+    assert image_color_db.reads and not jobs.reads
+    assert jobs.claims and not image_color_db.claims
+    assert len(jobs.writes) == 2 and not image_color_db.writes
+
+
+def test_resolve_with_a_pool_that_takes_no_job_still_answers(
+    image_color_db, monkeypatch, caplog
+):
+    # Both the early jobs and the background task fail to queue.
+    pool = MagicMock()
+    pool.submit.side_effect = RuntimeError("can't start new thread")
+    monkeypatch.setattr(image_color_service, "_shared_pool", lambda: pool)
+    image_color_db.claims_like_the_database = True
+    items, answers = _songs(2)
+    _use_provider(answers)
+    _use_cache()
+
+    with caplog.at_level(logging.WARNING):
+        response = _post(items)
+
+    assert response.status_code == 200
+    assert [s["track_id"] for s in response.json()["data"]["found"]] == [
+        "v0-0",
+        "v1-0",
+    ]
+    assert "image_color job not queued" in caplog.text
+    # The two early jobs and the first one of the background task.
+    assert pool.submit.call_count == 3
+
+
+def test_resolve_with_nothing_found_computes_no_color(image_color_db):
+    _use_provider()
+    _use_cache()
+
+    response = _post([_item("A", "One"), _item("B", "Two")])
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "data": {"found": [], "not_found": 2}}
+    assert image_color_db.reads == []
+    assert image_color_db.claims == []
+
+
+@pytest.mark.parametrize("failure", ["read", "claim", "download", "write", "bug"])
+def test_resolve_color_failures_keep_the_songs(
+    failure, image_color_db, allow_image_downloads
+):
+    def fetch(url):
+        if failure == "download":
+            raise httpx.ConnectError("cdn down")
+        return _red_png()
+
+    allow_image_downloads(fetch)
+    image_color_db.claims_like_the_database = True
+    if failure == "read":
+        image_color_db.read_error = httpx.ConnectError("database down")
+    elif failure == "claim":
+        image_color_db.claim_error = httpx.ConnectError("database down")
+    elif failure == "write":
+        image_color_db.write_error = httpx.ConnectError("database down")
+    elif failure == "bug":
+        image_color_db.claim_error = RuntimeError("not an upstream error")
+    items, answers = _songs(2)
+    _use_provider(answers)
+    _use_cache()
+
+    response = _post([*items, _item("B", "Missing")])
+    _drain_color_jobs()
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert [s["track_id"] for s in data["found"]] == ["v0-0", "v1-0"]
+    assert data["not_found"] == 1
+    assert response.headers["Cache-Control"] == "no-store"
 
 
 # --- POST /ai/resolve-tracks: unplayable tracks (ADR 031) --------------------

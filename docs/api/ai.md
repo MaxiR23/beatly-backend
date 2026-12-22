@@ -94,8 +94,15 @@ Time: up to 5 searches at a time, each bounded to 4 s and all of them under
 the request's 12 s budget (see [conventions](conventions.md#time-limits)). An
 item whose search the budget cut counts as not found.
 
-Image colors work as in [search](search.md). Every response carries
-`Cache-Control: no-store`.
+Image colors: the request never waits for one. The color of the first match of
+each item is computed while the other searches run, so a response can already
+carry some of them; the rest are `null`. After the response the color of every
+song of `found` is computed, with no per-response cap, and the other
+candidates are never read or computed. A client gets the missing ones with
+[`POST /images/colors`](images.md). A failure of a color never changes the
+status or the songs.
+
+Every response carries `Cache-Control: no-store`.
 
 ## POST /ai/feedback
 

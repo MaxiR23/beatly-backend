@@ -13,6 +13,8 @@
 # - A total failure is a timeout only when every failure was a timeout, and
 #   it keeps the original exception as __cause__
 # - The partial-failure warning carries the cause class names, not the text
+# - Writing the candidates to the cache notes none of their images in the color
+#   scope of the request, which stays active
 #
 # What is covered:
 # - services/ai_resolve_service.py; the endpoint is in test/routes/test_ai.py
@@ -21,17 +23,20 @@
 #
 # SEE: services/ai_resolve_service.py
 
+import contextvars
 import logging
 from unittest.mock import MagicMock
 
 import pytest
 import requests
 
+from core.config import settings
 from core.exceptions import UpstreamError, UpstreamTimeout
+from core.image_color_scope import observe_image, open_image_color_scope
 from core.search_provider import PROVIDER_ERRORS
 from models.ai import ResolveTrackItem, ResolveTracksRequest
 from services.ai_resolve_service import _item_key, resolve_tracks
-from test.conftest import FakeUnplayableDb
+from test.conftest import FakeImageColorDb, FakeUnplayableDb
 
 _ServerError = PROVIDER_ERRORS[0]
 
@@ -64,6 +69,7 @@ def _resolve(provider, items):
         provider,
         _cache(),
         FakeUnplayableDb(),
+        MagicMock(),
         "user",
         ResolveTracksRequest(tracks=items),
     )
@@ -177,3 +183,35 @@ def test_the_partial_failure_warning_has_the_cause_classes_and_no_user_text(capl
     assert f"causes={names[0]}:1,{names[1]}:1" in caplog.text
     for secret in ("Secret", "Other", "slow", "boom"):
         assert secret not in caplog.text
+
+
+def test_writing_the_cache_notes_no_candidate_image(monkeypatch):
+    monkeypatch.setattr(settings, "image_color_allowed_hosts", ["images.example"])
+    rows = [_row("v1", "A"), _row("v2", "A")]
+    for n, row in enumerate(rows):
+        url = f"https://images.example/{n}=w60-h60"
+        row["thumbnails"] = [{"url": url}]
+    provider = MagicMock()
+    provider.search.return_value = rows
+    cache = _cache()
+
+    def run():
+        scope = open_image_color_scope()
+        resolve_tracks(
+            provider,
+            cache,
+            FakeUnplayableDb(),
+            FakeImageColorDb(),
+            "user",
+            ResolveTracksRequest(tracks=[_item("A", "T")]),
+        )
+        noted = dict(scope.seen)
+        observe_image("still", "active")
+        return noted, scope.seen
+
+    noted, after = contextvars.copy_context().run(run)
+
+    written = [call.args[0] for call in cache.pipeline.return_value.set.call_args_list]
+    assert _item_key(_item("A", "T")) in written
+    assert noted == {}
+    assert after == {"still": "active"}
