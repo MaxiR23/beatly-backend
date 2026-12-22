@@ -1,5 +1,6 @@
 # INFO: Reads the stored color of the images of a response and computes the
-# missing ones after the response is sent (ADR 021, ADR 023).
+# missing ones, after it is sent or, in AI resolve, during its searches
+# (ADR 021, ADR 023, ADR 032).
 
 # Two excepts in this module look like the antipattern CLAUDE.md prohibits (an
 # except that swallows an error and returns an empty value) and are not:
@@ -7,6 +8,8 @@
 #   of the color table and lets the response go out with color null. This is
 #   the explicit exception the owner decided (B2): a color is decoration, the
 #   same degradation as core/cache.py (ADR 006). The WARNING line stays.
+#   image_color_statuses (POST /images/colors) does not catch it: there the
+#   color is the data asked for.
 # - compute_image_colors runs as a background task: there is no caller to
 #   return anything to, and the state is not lost, it is persisted in
 #   image_colors.failed_at (D7). Its excepts are in _claim and _compute_one.
@@ -16,12 +19,19 @@
 #   httpx.InvalidURL, OSError, ValueError, Image.DecompressionBombError,
 #   SyntaxError); an exception outside them is a bug and escapes to the ASGI
 #   server log.
-# The log lines carry the class name of the failure and a digest of the image
-# key, never a message and never the URL.
+# A third one, _claim_and_compute, catches Exception: it is the whole job of an
+# early color (ADR 032), nobody reads its Future, so without it a bug would
+# leave no trace. It logs the traceback.
+# start_image_color catches the RuntimeError of a pool that cannot take the
+# job and only logs it: it runs inside a request that must not fail for a
+# color.
+# The other log lines carry the class name of the failure and a digest of the
+# image key, never a message and never the URL.
 
 import asyncio
 import hashlib
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -33,6 +43,7 @@ from PIL import Image
 from pydantic import BaseModel
 from supabase import Client
 
+from core.cache import CacheClient, cache_key
 from core.config import settings
 from core.dominant_color import (
     adjust_for_dark_theme,
@@ -42,13 +53,18 @@ from core.dominant_color import (
 )
 from core.exceptions import UpstreamError, UpstreamTimeout
 from core.image_color_scope import ImageColorScope
-from core.thumbnails import image_key
+from core.rate_limit import enforce_fixed_window
+from core.thumbnails import canonical_small_url, image_key
 from core.upstream import translate_upstream_errors
-from models.images import StoredImageColor
+from models.images import ImageColorsResult, ImageColorStatus, StoredImageColor
 
 logger = logging.getLogger(__name__)
 
 _MAX_URL_LENGTH = 2048
+
+# POST /images/colors: requests per user per window (fixed window of one hour).
+_STATUSES_PER_HOUR = 120
+_HOUR = 60 * 60
 
 
 # One pool per process, image_color_max_parallel_fetches threads: the only
@@ -61,6 +77,17 @@ def _pool() -> ThreadPoolExecutor:
         max_workers=settings.image_color_max_parallel_fetches,
         thread_name_prefix="image-color",
     )
+
+
+_pool_lock = threading.Lock()
+
+
+def _shared_pool() -> ThreadPoolExecutor:
+    # lru_cache may build the value twice when several threads ask for the
+    # first one at once (the searches of POST /ai/resolve-tracks do): the lock
+    # keeps it one pool per process.
+    with _pool_lock:
+        return _pool()
 
 
 class _ImageRejected(Exception):
@@ -141,13 +168,8 @@ def load_image_colors(db: Client, scope: ImageColorScope, payload: BaseModel) ->
         scope.loaded = True
         return
 
-    stored_keys = {_stored_key(key): key for key in eligible}
     try:
-        with translate_upstream_errors():
-            response = db.rpc(
-                "get_image_colors", {"p_keys": list(stored_keys)}
-            ).execute()
-            rows = [StoredImageColor.model_validate(row) for row in response.data]
+        _read_stored(db, scope, eligible, main_keys)
     except (UpstreamError, UpstreamTimeout) as exc:
         logger.warning(
             "image_colors read failed keys=%d: %s",
@@ -156,7 +178,20 @@ def load_image_colors(db: Client, scope: ImageColorScope, payload: BaseModel) ->
         )
         scope.read_failed = True
         scope.loaded = True
-        return
+
+
+def _read_stored(
+    db: Client,
+    scope: ImageColorScope,
+    eligible: dict[str, str],
+    main_keys: list[str],
+) -> None:
+    # Reads the stored rows and sorts the eligible keys into the scope. A
+    # failed read raises and leaves the scope untouched: each caller decides.
+    stored_keys = {_stored_key(key): key for key in eligible}
+    with translate_upstream_errors():
+        response = db.rpc("get_image_colors", {"p_keys": list(stored_keys)}).execute()
+        rows = [StoredImageColor.model_validate(row) for row in response.data]
 
     # A row of another key, which = ANY does not return, is ignored.
     rows = [
@@ -200,6 +235,47 @@ def load_image_colors(db: Client, scope: ImageColorScope, payload: BaseModel) ->
         {key: url for key, url in pending.items() if key not in scope.pending}
     )
     scope.loaded = True
+
+
+def image_color_statuses(
+    db: Client, cache: CacheClient, user_id: str, urls: list[str]
+) -> tuple[ImageColorsResult, ImageColorScope]:
+    # The stored color of each URL, and the scope with the ones still to be
+    # computed, for compute_image_colors after the response. A failed read
+    # raises (502/504): the color is the data asked for.
+    enforce_fixed_window(
+        cache,
+        cache_key("image_colors_rate", user_id),
+        limit=_STATUSES_PER_HOUR,
+        window_seconds=_HOUR,
+    )
+    # The URL to download is built here, never the one received: see
+    # canonical_small_url.
+    canonical = [canonical_small_url(url) for url in urls]
+    eligible: dict[str, str] = {}
+    for url in canonical:
+        if url is not None and is_color_eligible(url):
+            eligible.setdefault(image_key(url), url)
+
+    scope = ImageColorScope()
+    if eligible:
+        _read_stored(db, scope, eligible, [])
+        # Every pending one is computed: none is cut by the per-request cap.
+        scope.primary = list(scope.pending)
+
+    colors = []
+    for url, small in zip(urls, canonical, strict=True):
+        # None (no size suffix) matches nothing: unavailable.
+        key = None if small is None else image_key(small)
+        color = scope.colors.get(key)
+        if color is not None:
+            status = "ready"
+        elif key in scope.pending or key in scope.in_progress:
+            status = "pending"
+        else:
+            status = "unavailable"
+        colors.append(ImageColorStatus(url=url, color=color, status=status))
+    return ImageColorsResult(colors=colors), scope
 
 
 @lru_cache
@@ -249,11 +325,43 @@ async def compute_image_colors(db: Client, scope: ImageColorScope) -> None:
     await asyncio.gather(
         *(
             loop.run_in_executor(
-                _pool(), _compute_one, db, key, scope.pending[key], now
+                _shared_pool(), _compute_one, db, key, scope.pending[key], now
             )
             for key in claimed
         )
     )
+
+
+def start_image_color(db: Client, url: str) -> None:
+    # Queues the color of one image and returns at once: the claim, the
+    # download and the write all run in the pool (ADR 032).
+    if not is_color_eligible(url):
+        return
+    key = image_key(url)
+    try:
+        _shared_pool().submit(_claim_and_compute, db, key, url)
+    except RuntimeError as exc:
+        # No thread to be had, or the pool is closing. The background task
+        # asks for this color again after the response: a color never fails
+        # the request.
+        logger.warning(
+            "image_color job not queued key=%s: %s",
+            _key_digest(key),
+            type(exc).__name__,
+        )
+
+
+def _claim_and_compute(db: Client, key: str, url: str) -> None:
+    try:
+        # The claim is made when the job runs, not when it is queued: the time
+        # in the queue does not count for image_color_abandoned_after. An
+        # empty claim means the color exists or another job has the key.
+        now = datetime.now(UTC)
+        if _claim(db, [key], now):
+            _compute_one(db, key, url, now)
+    except Exception:
+        # Nobody reads this Future: without this line a bug would be lost.
+        logger.exception("image_color job failed key=%s", _key_digest(key))
 
 
 def _claim(db: Client, candidates: list[str], now: datetime) -> list[str]:

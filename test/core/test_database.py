@@ -29,6 +29,9 @@
 #   timeout is ingest_rpc_timeout and whose other phases are the Settings
 #   ones; build_supabase_http_client without read_timeout keeps the
 #   supabase_read_timeout
+# - get_image_color_jobs_client builds a service-role client over HTTP/1.1
+#   with the Settings timeouts, apart from get_db, once even when two threads
+#   ask for the first one
 # - Neither real client emits postgrest's timeout DeprecationWarning
 # - Evicting a real per-user client closes its injected httpx.Client and
 #   the transport inside it
@@ -57,7 +60,13 @@ from supabase import create_client as real_create_client
 
 from core import database
 from core.config import settings
-from core.database import get_db, get_ingest_db, get_supabase, get_user_client
+from core.database import (
+    get_db,
+    get_image_color_jobs_client,
+    get_ingest_db,
+    get_supabase,
+    get_user_client,
+)
 from core.supabase_transport import SupabaseTransport, build_supabase_http_client
 
 
@@ -419,3 +428,57 @@ def test_evicting_a_real_user_client_closes_its_httpx_client(monkeypatch):
     assert session.is_closed
     assert inner_closes == [True]
     assert first.auth._http_client.is_closed
+
+
+def test_image_color_jobs_client_is_service_role_http_1_1(monkeypatch):
+    monkeypatch.setattr(database, "create_client", real_create_client)
+    monkeypatch.setattr(database.settings, "supabase_url", "http://localhost:54321")
+    monkeypatch.setattr(database.settings, "supabase_service_role_key", "service-key")
+    database._image_color_jobs_client.cache_clear()
+    try:
+        client = get_image_color_jobs_client()
+        session = client.postgrest.session
+        try:
+            assert get_image_color_jobs_client() is client
+            assert client.postgrest.headers["Authorization"] == "Bearer service-key"
+            assert session.timeout == _settings_timeout()
+            assert session.follow_redirects is True
+            assert isinstance(session._transport, SupabaseTransport)
+            assert session._transport._inner._pool._http2 is False
+        finally:
+            session.close()
+    finally:
+        database._image_color_jobs_client.cache_clear()
+
+
+def test_image_color_jobs_client_is_apart_from_get_db_and_built_once(monkeypatch):
+    built = []
+    together = threading.Barrier(2, timeout=0.2)
+
+    def factory(url, key, options=None):
+        # Passes only if a second client is being built at the same time.
+        try:
+            together.wait()
+        except threading.BrokenBarrierError:
+            pass
+        built.append(MagicMock())
+        return built[-1]
+
+    monkeypatch.setattr(database, "create_client", factory)
+    database._image_color_jobs_client.cache_clear()
+    try:
+        threads = [
+            threading.Thread(target=get_image_color_jobs_client) for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+
+        assert len(built) == 1
+        get_supabase.cache_clear()
+        together.reset()
+        assert get_db() is not get_image_color_jobs_client()
+    finally:
+        database._image_color_jobs_client.cache_clear()
+        get_supabase.cache_clear()

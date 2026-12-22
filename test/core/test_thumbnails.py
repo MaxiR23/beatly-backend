@@ -22,6 +22,8 @@
 # - image_key is the URL up to the first size suffix, the same for every size
 #   of one image, and the whole URL when there is no suffix
 # - mosaic_tiers keeps the length and the order, and [] gives []
+# - canonical_small_url depends on the image key alone: what follows the size
+#   suffix is dropped, and a URL without suffix gives None
 #
 # What is covered:
 # - Smart crop and plain rewrite, exact -p flag, idempotence, first
@@ -39,6 +41,7 @@ from core.thumbnails import (
     LARGE_IMAGE_SIZE,
     MEDIUM_IMAGE_SIZE,
     SMALL_IMAGE_SIZE,
+    canonical_small_url,
     image_key,
     image_tiers,
     mosaic_tiers,
@@ -290,3 +293,21 @@ def test_image_key_of_a_url_without_suffix_is_the_url():
     url = "https://i.ytimg.com/vi/abc/hq720.jpg"
 
     assert image_key(url) == url
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://h/abc=w60-h60-l90-rj", "https://h/abc=w192-h192-p"),
+        ("https://h/abc=w60-h60/../def", "https://h/abc=w192-h192-p"),
+        ("https://h/abc=w60-h60?x=1", "https://h/abc=w192-h192-p"),
+    ],
+)
+def test_canonical_small_url_depends_on_the_image_key_alone(url, expected):
+    assert canonical_small_url(url) == expected
+    assert image_key(expected) == image_key(url)
+
+
+@pytest.mark.parametrize("url", ["https://h/abc", "https://h/abc=s192", "not a url"])
+def test_canonical_small_url_is_none_without_a_size_suffix(url):
+    assert canonical_small_url(url) is None

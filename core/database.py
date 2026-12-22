@@ -1,8 +1,9 @@
-# INFO: Three Supabase clients: get_db, service-role, for catalog/public
+# INFO: Four Supabase clients: get_db, service-role, for catalog/public
 # domains (get_unplayable_db is an alias of it for the blocked-tracks
 # lookup); get_ingest_db, service-role with a longer read timeout, for the
-# ingest write; get_user_client, anon key + the caller's JWT, cached per
-# token, for the six user-data domains.
+# ingest write; get_image_color_jobs_client, service-role, for the claims and
+# writes of the image color jobs; get_user_client, anon key + the caller's
+# JWT, cached per token, for the six user-data domains.
 
 import threading
 from collections import OrderedDict
@@ -54,6 +55,28 @@ def get_ingest_db() -> Client:
             )
         ),
     )
+
+
+_image_color_jobs_lock = threading.Lock()
+
+
+@lru_cache
+def _image_color_jobs_client() -> Client:
+    # Service-role over HTTP/1.1 (ADR 032): many claims and writes run at once
+    # from the color pool, and on the HTTP/2 connection of get_db one read
+    # error would fail every request that shares it (ADR 017).
+    return create_client(
+        settings.supabase_url,
+        settings.supabase_service_role_key,
+        ClientOptions(httpx_client=build_supabase_http_client(http2=False)),
+    )
+
+
+def get_image_color_jobs_client() -> Client:
+    # lru_cache may build the value twice when several threads ask for the
+    # first one at once: the lock keeps it one client per process.
+    with _image_color_jobs_lock:
+        return _image_color_jobs_client()
 
 
 # Each cached client owns its own httpx.Client with its own connection

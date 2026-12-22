@@ -25,10 +25,10 @@ def resolve_tracks_route(
     unplayable_db: Client = Depends(get_unplayable_db),  # noqa: B008
     colors: ImageColors = Depends(image_colors),  # noqa: B008
 ) -> ApiSuccess[ResolveTracksResult]:
-    return with_image_colors(
-        colors,
-        ok_response(resolve_tracks(provider, cache, unplayable_db, user_id, payload)),
+    result = resolve_tracks(
+        provider, cache, unplayable_db, colors.jobs_db, user_id, payload
     )
+    return with_image_colors(colors, ok_response(result), capped=False)
 
 
 @router.post("/feedback", response_model=ApiSuccess[None])

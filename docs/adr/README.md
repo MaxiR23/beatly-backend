@@ -352,6 +352,22 @@ record described.
   to three Redis timeouts per request (limit, read, write), one more than 006
   accepts; `030-ai-runs-on-the-device-and-the-back-only-resolves-songs-and-stores-feedback.md`
   records that exception. The rest of 006 stands.
+- `021-image-colors-are-read-per-request-and-computed-after-the-response.md`:
+  since #254 the colors of `POST /ai/resolve-tracks` can start before the
+  response is sent, and a failed read of the colors does fail
+  `POST /images/colors` (502 or 504). See
+  `032-ai-image-colors-start-during-the-searches.md`.
+- `022-image-colors-are-computed-in-parallel-and-shorten-the-cache.md`: the
+  default of `IMAGE_COLOR_MAX_PARALLEL_FETCHES` is 8 and not 4, and on
+  `POST /ai/resolve-tracks` and `POST /images/colors` every pending image is
+  computed, not only the main ones past the limit (`032`).
+- `017-user-client-talks-http-1-1.md` and
+  `021-image-colors-are-read-per-request-and-computed-after-the-response.md`:
+  `get_db` stays on HTTP/2, and so does the read of the stored colors through
+  `get_image_color_db`. Since #254 the claims and writes of the color jobs
+  leave through a service-role client of their own over HTTP/1.1
+  (`get_image_color_jobs_client`). See
+  `032-ai-image-colors-start-during-the-searches.md`.
 
 ## Files
 
@@ -560,3 +576,7 @@ record described.
   search, the bounded exception that a failed lookup logs and serves the list
   unfiltered with `no-store`, why the lookup has its own dependency and one
   lookup in batches of 400 ids, and the lists that are not filtered.
+- `032-ai-image-colors-start-during-the-searches.md` — why the colors of AI
+  resolve start as each search ends and nothing waits for them, why it has no
+  per-response cap and ignores the other candidates, why the pool has 8
+  threads, and `POST /images/colors` for the colors that did not arrive.

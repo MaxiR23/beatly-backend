@@ -106,6 +106,7 @@ def _resolve(admin, answers, items):
         provider,
         cache,
         admin,
+        admin,
         f"it-{uuid4().hex}",
         ResolveTracksRequest(tracks=items),
     )

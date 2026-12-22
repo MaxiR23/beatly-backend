@@ -22,9 +22,9 @@ class ImageColorScope:
     colors: dict[str, str] = field(default_factory=dict)
     # image_key -> URL still to be computed after the response is sent.
     pending: dict[str, str] = field(default_factory=dict)
-    # Keys of the main images (the top-level image, the mosaic tiles) that
-    # are still pending, in order. They are computed first and never fall
-    # outside the per-request cap.
+    # Pending keys that never fall outside the per-request cap, in order: the
+    # main images (the top-level image, the mosaic tiles), or every pending
+    # key in POST /ai/resolve-tracks and POST /images/colors (ADR 032).
     primary: list[str] = field(default_factory=list)
     # Eligible keys that another request claimed inside the retry window and
     # has not written yet. They are not claimed or computed from here, but

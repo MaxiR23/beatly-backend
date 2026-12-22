@@ -291,7 +291,7 @@ def test_image_color_settings_default_to_the_adr_values(monkeypatch):
     assert settings.image_color_retry_after == 86_400
     assert settings.image_color_abandoned_after == 30
     assert settings.image_color_max_per_request == 10
-    assert settings.image_color_max_parallel_fetches == 4
+    assert settings.image_color_max_parallel_fetches == 8
     assert settings.image_color_pending_max_age == 5
     assert settings.image_color_background == "#0e0e0e"
     assert settings.image_color_min_background_contrast == 1.5
@@ -314,7 +314,7 @@ def test_a_retired_concurrency_variable_does_not_stop_the_startup(monkeypatch):
 
     settings = Settings(_env_file=None, **_SUPABASE_KWARGS)
 
-    assert settings.image_color_max_parallel_fetches == 4
+    assert settings.image_color_max_parallel_fetches == 8
 
 
 def test_defaults_ignore_a_dotenv_file_in_the_working_directory(monkeypatch, tmp_path):

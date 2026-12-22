@@ -4,12 +4,17 @@
 # guard that keeps any test from downloading an image.
 #
 # Tested:
-# - Every mock test gets a FakeImageColorDb through the get_image_color_db
-#   override (core/image_color_dependency.py), so no test reaches a real
-#   database for the colors
+# - Every mock test gets a FakeImageColorDb through the get_image_color_db and
+#   get_image_color_jobs_db overrides (core/image_color_dependency.py), so no
+#   test reaches a real database for the colors; building the real jobs client
+#   through a dependency nobody overrode is an AssertionError
 # - services.image_color_service._fetch_image is replaced by a stub that
 #   records its calls; a test that triggers a download it did not allow
 #   fails at teardown
+# - The downloads pool is drained and dropped at the end of every mock test,
+#   before the stub is removed: an early color job can outlive its request
+# - The read and the claim of the fake take its lock: pool threads claim at
+#   once, and the database is atomic
 # - The fake records one entry per upsert (upsert_calls) and per update
 #   (update_calls, the write of a failure, which only touches a row still
 #   without color), can fail the write of chosen keys only (write_error_for)
@@ -52,9 +57,10 @@ import httpx
 import pytest
 
 from app import app
+from core import image_color_dependency
 from core.config import settings
 from core.database import get_unplayable_db
-from core.image_color_dependency import get_image_color_db
+from core.image_color_dependency import get_image_color_db, get_image_color_jobs_db
 from services import image_color_service
 
 
@@ -188,6 +194,11 @@ class FakeImageColorDb:
         return _FakeTable(self)
 
     def _read(self, params: dict):
+        # Several threads read and claim: atomic, like the database.
+        with self.lock:
+            return self._read_locked(params)
+
+    def _read_locked(self, params: dict):
         if self.read_error is not None:
             raise self.read_error
         self.reads.append(list(params["p_keys"]))
@@ -227,6 +238,10 @@ class FakeImageColorDb:
         ]
 
     def _claim(self, params: dict):
+        with self.lock:
+            return self._claim_locked(params)
+
+    def _claim_locked(self, params: dict):
         if self.claim_error is not None:
             raise self.claim_error
         self.claims.append(list(params["p_keys"]))
@@ -343,6 +358,10 @@ def _image_color_allowed_hosts(monkeypatch):
     )
 
 
+def _no_real_client():
+    raise AssertionError("a mock test asked for the real image color client")
+
+
 @pytest.fixture(autouse=True)
 def _image_color_harness(request, monkeypatch):
     if request.node.get_closest_marker("integration"):
@@ -351,11 +370,23 @@ def _image_color_harness(request, monkeypatch):
     db = FakeImageColorDb()
     stub = DownloadStub()
     app.dependency_overrides[get_image_color_db] = lambda: db
+    app.dependency_overrides[get_image_color_jobs_db] = lambda: db
+    # A dependency nobody overrode (an app a test builds) must not reach a
+    # real client.
+    monkeypatch.setattr(
+        image_color_dependency, "get_image_color_jobs_client", _no_real_client
+    )
     monkeypatch.setattr(image_color_service, "_fetch_image", stub)
     request.node.image_color_db = db
     request.node.download_stub = stub
     yield db
+    # An early color job (ADR 032) can outlive its request: the pool is drained
+    # while the stub is still in place, so none of them reaches the network.
+    if image_color_service._pool.cache_info().currsize:
+        image_color_service._pool().shutdown(wait=True)
+        image_color_service._pool.cache_clear()
     app.dependency_overrides.pop(get_image_color_db, None)
+    app.dependency_overrides.pop(get_image_color_jobs_db, None)
     assert stub.unexpected == [], "a test downloaded an image it did not allow"
 
 

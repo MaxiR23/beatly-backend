@@ -9,7 +9,7 @@ from supabase import Client
 
 from core.cache_control import cap_max_age
 from core.config import settings
-from core.database import get_supabase
+from core.database import get_image_color_jobs_client, get_supabase
 from core.image_color_scope import ImageColorScope, open_image_color_scope
 from services.image_color_service import compute_image_colors, load_image_colors
 
@@ -23,9 +23,18 @@ def get_image_color_db() -> Client:
     return get_supabase()
 
 
+def get_image_color_jobs_db() -> Client:
+    # The claims and writes of the color jobs go through a client of their own
+    # (core/database.py); the read of the stored colors stays on
+    # get_image_color_db, so a response pays no new connection for it.
+    return get_image_color_jobs_client()
+
+
 @dataclass(frozen=True)
 class ImageColors:
+    # db reads the stored colors; jobs_db claims and writes them.
     db: Client
+    jobs_db: Client
     scope: ImageColorScope
     # The sub-response FastAPI hands to the route too: with_image_colors
     # shortens its Cache-Control through it.
@@ -45,18 +54,23 @@ async def image_colors(
     background_tasks: BackgroundTasks,
     response: Response,
     db: Client = Depends(get_image_color_db),  # noqa: B008
+    jobs_db: Client = Depends(get_image_color_jobs_db),  # noqa: B008
 ) -> ImageColors:
     scope = open_image_color_scope()
-    background_tasks.add_task(compute_image_colors, db, scope)
-    return ImageColors(db=db, scope=scope, response=response)
+    background_tasks.add_task(compute_image_colors, jobs_db, scope)
+    return ImageColors(db=db, jobs_db=jobs_db, scope=scope, response=response)
 
 
-def with_image_colors(colors: ImageColors, envelope: T) -> T:
+def with_image_colors(colors: ImageColors, envelope: T, *, capped: bool = True) -> T:
     # Depends on the route setting its Cache-Control before calling this (the
     # routes with a max-age do). While a color is still to be computed the
     # max-age is capped so the client asks again soon; no-cache and no-store
     # are left alone.
+    # capped=False (POST /ai/resolve-tracks): every pending image is computed,
+    # not only image_color_max_per_request of them.
     load_image_colors(colors.db, colors.scope, envelope)
+    if not capped:
+        colors.scope.primary = list(colors.scope.pending)
     if colors.scope.awaiting_colors:
         cap_max_age(colors.response, settings.image_color_pending_max_age)
     return envelope

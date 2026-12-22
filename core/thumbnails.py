@@ -60,6 +60,18 @@ def image_key(url: str) -> str:
     return re.split(_SIZE_SUFFIX, url, maxsplit=1)[0]
 
 
+def canonical_small_url(url: str) -> str | None:
+    # A function of the image key alone: whatever follows the size suffix is
+    # dropped. Otherwise ".../abc=w60-h60/../def" would be stored under the
+    # key of abc with the color of def (httpx resolves the "..").
+    # None for a URL without suffix: it asks for the original, whatever its
+    # size, under the key that the sized URLs of one image share.
+    key = image_key(url)
+    if key == url:
+        return None
+    return f"{key}=w{SMALL_IMAGE_SIZE}-h{SMALL_IMAGE_SIZE}-p"
+
+
 def _tiers(url: str) -> ImageTiers:
     # Derives from the already rewritten legacy URL (544, 1200 or 512): the
     # rewrite touches only the first size suffix and is idempotent, so the

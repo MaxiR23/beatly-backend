@@ -134,7 +134,9 @@ so an assertion on the exact arguments is the only thing that actually
 pins behaviour.
 
 The mock tests get the image color table from `test/conftest.py`: an autouse
-fixture overrides `get_image_color_db` with a `FakeImageColorDb` and replaces
+fixture overrides `get_image_color_db` (the read of the stored colors) and
+`get_image_color_jobs_db` (the claims and writes) with one `FakeImageColorDb`,
+fails a test that builds the real client of the jobs, and replaces
 the image download with a stub that fails the test if it is called without
 the test allowing it (`allow_image_downloads`). The same file has an autouse
 fixture, `_image_color_allowed_hosts`, that sets
@@ -201,12 +203,15 @@ Image downloads are stubbed in `test/integration/conftest.py`: the stub of
 `services.image_color_service._fetch_image` always raises, so no integration
 test goes out to the image CDN, every image on an allowed host is recorded
 as a failed attempt in `public.image_colors` and its `color` is `null`,
-deterministically. Only `test_image_colors_integration.py` swaps in a stub
-that returns an image, to prove a route computes the color and serves it on
-the next read.
+deterministically. The tests of image colors, AI and images swap in a stub
+that returns an image, to prove a route computes the color and stores it.
 The computation is an `async` background task that waits for its jobs in the
 downloads pool, so a `TestClient` call returns only after the color is
-written and the next read already sees it.
+written and the next read already sees it. The exception is the jobs
+`POST /ai/resolve-tracks` starts during its searches: nothing waits for them,
+so a test drains the pool (`shutdown(wait=True)` and `_pool.cache_clear()`)
+before reading rows. The autouse harness of the mock tests does that at the
+end of each test, before it removes the download stub.
 
 Isolation is by data: a new user per test and unique ids, with no teardown.
 In CI the database is new on every run; locally, to start from zero run

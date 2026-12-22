@@ -65,7 +65,7 @@ here" from "navigation error".
 | `track_not_found` | 404 | No track on the external provider matches the given id, as reported by its own playability status. Also returned when the requested track does not meet the [track artists rule](#track-artists) (`GET /tracks/{id}/upnext`, `GET /public/tracks/{id}`) |
 | `genre_not_found` | 404 | No genre matches the given slug. Returned by `GET /genres/{slug}/playlists` and `GET /genres/{slug}/categories`, and by `POST /ingest/genres` when a slug of the body matches no genre; nothing is written |
 | `too_few_artists` | 422 | `POST /onboarding/complete`: fewer than 5 of the artists sent exist after skipping the ones the external provider confirms are gone; nothing was written |
-| `rate_limited` | 429 | Too many requests from this user in a short window. Returned by `POST /errors/playback` past its per-user cap (nothing was stored), by `POST /ai/resolve-tracks` past 20 requests per hour, and by `POST /ai/feedback` past 30 per hour (nothing was stored) |
+| `rate_limited` | 429 | Too many requests from this user in a short window. Returned by `POST /errors/playback` past its per-user cap (nothing was stored), by `POST /ai/resolve-tracks` past 20 requests per hour, by `POST /ai/feedback` past 30 per hour (nothing was stored), and by `POST /images/colors` past 120 per hour |
 
 ## Time limits
 
@@ -221,7 +221,7 @@ four categories, by domain and not by HTTP method.
 | Served from the server-side cache: `/search`, `/album/{id}`, `/artist/{id}`, the other three `/tracks/{id}/...` endpoints, and `/public/album/{id}`, `/public/artist/{id}`, `/public/tracks/{id}` | `max-age=<N>` |
 | `/tracks/{id}/upnext`, served from the server-side cache but filtered per caller | `private, max-age=<N>` |
 | User data: `/library`, `/likes`, `/playlists`, `/profile`, `/bug-reports`, `/plays`, `/recents`, `/recommendations`, `/onboarding`, for every method | `private, no-cache` |
-| Everything else (`/ai`, `/genres`, `/genre-playlists`, `/releases`, `/errors`, `/ingest`, `/public/playlists/{id}`, `/public/genre-playlists/{id}`, `/health`) | `no-store` |
+| Everything else (`/ai`, `/images`, `/genres`, `/genre-playlists`, `/releases`, `/errors`, `/ingest`, `/public/playlists/{id}`, `/public/genre-playlists/{id}`, `/health`) | `no-store` |
 
 `N` is the time the server-side cache entry has left, in whole seconds,
 not the operation's full TTL. A client that keeps the response for `N`
@@ -394,10 +394,16 @@ with the same length and the same order, each element being `small`,
   per-response limit; the related items come after. Each color is saved as
   soon as it is computed, up to `IMAGE_COLOR_MAX_PARALLEL_FETCHES` at once
   per process.
+- `POST /ai/resolve-tracks` differs: the colors of the first matches start
+  during its searches, so the first response can carry some, and every song of
+  `found` is computed, without the per-response limit (see [ai](ai.md)). The
+  answer still waits for none.
 - It is never an error and never has a `reason`. If the colors cannot be read
   (the database failing, for example) the response keeps its status and its
   body and every `color` is `null`; nothing in the status code tells it.
-  Reading the stored image colors never fails the request.
+  Reading the stored image colors never fails the request. The exception is
+  [`POST /images/colors`](images.md), where the color is the data asked for and
+  a failed read is 502 or 504.
 - It is one color per picture: every size of one picture (`small`, `medium`,
   `large`, and the `544` of `thumbnail_url`) has the same color.
 - IMPORTANT: `IMAGE_COLOR_ALLOWED_HOSTS` must be set for colors to appear.
@@ -434,7 +440,7 @@ When the adjustment changes, every stored color is computed again, so every
 |---|---|---|
 | `IMAGE_COLOR_PENDING_MAX_AGE` | `5` | seconds; ceiling of `max-age` while a color is pending, 0 or more (0 revalidates always; 5 leaves room for the color to be stored, about 1 s for a full cold batch, see ADR 022) |
 | `IMAGE_COLOR_ABANDONED_AFTER` | `30` | seconds after which a color still being computed is taken as abandoned and computed again; above the fetch timeout and at most the 24 hour retry window (see ADR 022) |
-| `IMAGE_COLOR_MAX_PARALLEL_FETCHES` | `4` | images downloaded at once per process, 1 or more |
+| `IMAGE_COLOR_MAX_PARALLEL_FETCHES` | `8` | images downloaded at once per process, 1 or more |
 | `IMAGE_COLOR_BACKGROUND` | `#0e0e0e` | background of the app, `#rrggbb` lowercase |
 | `IMAGE_COLOR_MIN_BACKGROUND_CONTRAST` | `1.5` | minimum contrast against the background, 1-21 |
 | `IMAGE_COLOR_MIN_WHITE_TEXT_CONTRAST` | `4.5` | minimum contrast of white text on the color, 1-21 |

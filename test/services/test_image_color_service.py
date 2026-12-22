@@ -47,6 +47,11 @@
 #   the failed write of one image does not block the others
 # - Two batches at once both claim and finish: nothing is dropped
 # - compute_image_colors is a coroutine function
+# - The early job (start_image_color) claims when it runs and not when queued;
+#   it and the background task download an image once, whichever claims first;
+#   an unexpected error is logged; an ineligible URL queues nothing; threads
+#   asking for the first pool at once build one; a pool that refuses the job
+#   is logged and does not raise
 # - Every key sent to the database (the read, the claim, the write of a
 #   color, the write of a failure) carries the algorithm version prefix and
 #   the scope keeps the bare key; a row without the prefix is ignored,
@@ -69,6 +74,7 @@ import threading
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from typing import Any
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -85,6 +91,7 @@ from services.image_color_service import (
     compute_image_colors,
     is_color_eligible,
     load_image_colors,
+    start_image_color,
 )
 
 # The module attribute is replaced by a stub for every test (test/conftest.py);
@@ -1207,3 +1214,135 @@ def test_the_log_digest_is_of_the_unversioned_key(
     allow_image_downloads(unreachable)
     _compute(image_color_db, _load(image_color_db, f"{other}=w60-h60"))
     assert f"image_color failed key={other_digest}: ConnectError" in caplog.text
+
+
+# --- The early job of one image (ADR 032) ------------------------------------
+
+_URL = f"{_HOST}=w192-h192-p"
+
+
+def _drain():
+    image_color_service._pool().shutdown(wait=True)
+    image_color_service._pool.cache_clear()
+
+
+def test_a_queued_early_job_downloads_nothing_after_the_background_claimed(
+    image_color_db, allow_image_downloads, monkeypatch
+):
+    monkeypatch.setattr(settings, "image_color_max_parallel_fetches", 1)
+    stub = allow_image_downloads(lambda url: _red_png())
+    image_color_db.claims_like_the_database = True
+    release = threading.Event()
+    claimed = threading.Event()
+    original = image_color_db._claim
+
+    def claim(params):
+        rows = original(params)
+        claimed.set()
+        return rows
+
+    monkeypatch.setattr(image_color_db, "_claim", claim)
+    scope = _load(image_color_db, f"{_HOST}=w60-h60")
+    # The only thread is busy, so the early job waits in the queue.
+    image_color_service._shared_pool().submit(release.wait, 5)
+    start_image_color(image_color_db, _URL)
+    # Queued, not claimed: the claim is made when the job runs.
+    assert image_color_db.claims == []
+
+    background = threading.Thread(target=_compute, args=(image_color_db, scope))
+    background.start()
+    try:
+        assert claimed.wait(timeout=2)
+    finally:
+        release.set()
+        background.join(timeout=5)
+    _drain()
+
+    assert len(image_color_db.claims) == 2
+    assert len(stub.calls) == 1
+    assert image_color_db.stored[_stored_key(_KEY)]["color"] == "#ee0000"
+
+
+def test_the_background_downloads_nothing_while_the_early_job_has_the_key(
+    image_color_db, allow_image_downloads
+):
+    image_color_db.claims_like_the_database = True
+    release = threading.Event()
+    downloading = threading.Event()
+
+    def fetch(url):
+        downloading.set()
+        assert release.wait(timeout=5)
+        return _red_png()
+
+    stub = allow_image_downloads(fetch)
+    # Read before the claim: the background task still sees the key as pending.
+    scope = _load(image_color_db, f"{_HOST}=w60-h60")
+    start_image_color(image_color_db, _URL)
+    try:
+        assert downloading.wait(timeout=2)
+        _compute(image_color_db, scope)
+    finally:
+        release.set()
+    _drain()
+
+    assert len(image_color_db.claims) == 2
+    assert stub.calls == [_URL]
+
+
+def test_an_unexpected_error_of_an_early_job_is_logged(image_color_db, caplog):
+    image_color_db.claim_error = RuntimeError("boom")
+
+    start_image_color(image_color_db, _URL)
+    _drain()
+
+    assert "image_color job failed" in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_an_ineligible_url_queues_nothing(image_color_db):
+    start_image_color(image_color_db, "https://169.254.169.254/x=w192-h192-p")
+
+    assert image_color_service._pool.cache_info().currsize == 0
+    assert image_color_db.claims == []
+
+
+def test_threads_asking_for_the_first_pool_at_once_build_one(monkeypatch):
+    built = []
+    together = threading.Barrier(2, timeout=0.2)
+
+    class Slow(image_color_service.ThreadPoolExecutor):
+        def __init__(self, *args, **kwargs):
+            built.append(self)
+            # Passes only if a second pool is being built at the same time.
+            try:
+                together.wait()
+            except threading.BrokenBarrierError:
+                pass
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(image_color_service, "ThreadPoolExecutor", Slow)
+    threads = [
+        threading.Thread(target=image_color_service._shared_pool) for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert len(built) == 1
+
+
+def test_a_job_the_pool_refuses_is_logged_and_does_not_raise(
+    image_color_db, monkeypatch, caplog
+):
+    pool = MagicMock()
+    pool.submit.side_effect = RuntimeError("cannot schedule new futures")
+    monkeypatch.setattr(image_color_service, "_shared_pool", lambda: pool)
+
+    start_image_color(image_color_db, _URL)
+
+    assert "image_color job not queued" in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "cannot schedule" not in caplog.text
+    assert _HOST not in caplog.text

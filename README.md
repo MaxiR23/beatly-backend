@@ -46,6 +46,7 @@ Domains implemented so far, one doc per file in `docs/api/`:
 | tracks | get a track's up-next queue, lyrics, related content and credits |
 | public | share links for an album, an artist, a playlist, a genre playlist and a track, served with no token |
 | errors | report a playback error |
+| images | get the stored color of up to 50 images and compute the missing ones |
 | auth | not a router — the `get_current_user_id` / `get_current_profile` dependencies other routers use to authenticate and gate requests |
 
 Everything except `/health`, `/genres*`, `/genre-playlists/*`, `/releases` and
@@ -78,7 +79,7 @@ token.
     cp .env.example .env      fill in the Supabase values
     source venv/bin/activate
     docker compose up -d redis    local cache, optional
-    uvicorn app:app --reload
+    uvicorn app:app --reload / uvicorn app:app --reload --host 0.0.0.0
 
 Without Redis running, the API works the same: it just goes to the
 external provider on every request instead of serving a cached response.
